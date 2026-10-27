@@ -306,7 +306,7 @@ fn update_one(session: &SshSession, agent: AgentKind) -> Result<UpdateOutcome> {
 /// Re-run an embedded installer script as root with the force flag set,
 /// piping the script over stdin so it never lands on argv.
 fn reinstall_as_root(session: &SshSession, script: &str) -> Result<()> {
-    let user = guest::GuestUser::new(session.target.user.as_ref())?;
+    let user = guest::GuestUser::new(session.target.user().as_ref())?;
     session.target.exec_with_stdin(
         RemoteCommand::new()
             .literal("sudo env GUEST_USER=")
@@ -454,7 +454,7 @@ fn check_line(row: &CheckRow) -> String {
 
 /// Absolute guest path of an agent's binary for the session's guest user.
 fn agent_binary(session: &SshSession, agent: AgentKind) -> Result<GuestPath> {
-    Ok(agent.binary(&guest::GuestUser::new(session.target.user.as_ref())?))
+    Ok(agent.binary(&guest::GuestUser::new(session.target.user().as_ref())?))
 }
 
 /// Read an agent's installed version over SSH, or `None` if the binary is
