@@ -1,10 +1,9 @@
 # Trust model
 
-This is the engineering-facing trust model for `coop` — the authoritative list
-of trust boundaries, taint sources, and the invariants that hold the isolation
-together. The shared [`review`](../.agents/skills/review/SKILL.md) workflow
-reads this file, and the root [`AGENTS.md`](../AGENTS.md) "Trust model" section
-points here. Apply these checks whenever you build or review a change.
+This document records coop's trust boundaries, taint sources, and isolation
+invariants. It is the security reference for contributors. The
+[`review`](../.agents/skills/review/SKILL.md) workflow and
+[`AGENTS.md`](../AGENTS.md) link to it.
 
 This complements — it does not replace — [`SECURITY.md`](../SECURITY.md), which
 is the vulnerability-disclosure policy. `SECURITY.md` tells outsiders how to
@@ -31,15 +30,13 @@ broad autonomy *inside* that boundary, so the guest is deliberately permissive:
 - pi has no per-tool approval prompts. It is launched with `--approve`, which
   trusts the project's `.pi/` resources; `--ask` omits it.
 
-This is intentional and correct: there is **no privilege boundary inside the
-guest to protect** — the whole VM is the blast radius. The security model is
-"anything the agent does stays in the VM." Every rule below exists to keep that
-true: to stop guest-authored (therefore untrusted) data from escalating across
-the VM boundary into host code execution, host filesystem escape, or credential
-exposure.
-
-Treat the guest as **untrusted** from the host's point of view, even though the
-user launched it.
+The guest has broad privileges within its VM. Guest execution is isolated
+from the host, but configured channels cross the boundary: live mounts, file
+sync, forwarded credentials, SSH, and host-side services. The controls below
+limit how guest-authored data can affect host execution, filesystem paths, and
+credentials. They do not make guest-controlled content safe for host tools to
+process. The host treats the guest as **untrusted**, even though the user
+launched it.
 
 ## Trust zones
 
@@ -150,8 +147,10 @@ The Linux network control-plane family is one narrow implementation of this
 contract. `network.rs` selects `sudo`, `ip`, `bridge`, `iptables`, and `sysctl`
 from exact absolute paths. Unset fields use candidates under `/usr/bin`,
 `/usr/sbin`, `/bin`, or `/sbin` and require the canonical target to remain
-under those roots. The invocation-selected config can replace an identity with
-one exact path for non-FHS layouts; an override never falls back to built-ins.
+under those roots. The built-in `sudo` candidate may also resolve to the exact
+`/usr/lib/cargo/bin/sudo` target seen on Ubuntu 26.04 CI. The invocation-selected
+config can replace an identity with one exact path for non-FHS layouts; an
+override never falls back to built-ins.
 Both forms validate every actually traversed path component and symlink hop and
 require root ownership, a regular executable target, and no group/other write
 bits. Configured paths establish filesystem control only, not package, hash,
@@ -168,6 +167,37 @@ it does not pin an inode, validate an executable's loader/library closure, or
 close inherited file descriptors. It also does not cover other host subprocess
 families. Exact overrides are re-resolved from the current config on every
 operation and are never persisted into instance state.
+
+Firecracker setup applies the same pathname checks to its system tools. On the
+Ubuntu CI coreutils layout, the conventional candidates for `cat`, `chmod`,
+`rm`, `mkdir`, `tee`, `chroot`, `rmdir`, `id`, and `timeout` may also resolve to
+their exact `/usr/lib/cargo/bin/coreutils/<tool>` targets. Only those setup
+roles accept those targets; ownership and writability checks still cover every
+path component. The bootstrap phase resolves `sudo`, `timeout`, and `curl`, the
+available package prerequisites, and `apt-get` plus `cat` if installation is
+needed before setup's first storage change.
+After package installation, setup re-resolves `sudo` and `timeout`, then resolves `tar`, `gzip`, `chmod`, `rm`,
+`unsquashfs`, `ssh-keygen`, `mkdir`, `tee`, `chroot`, `rmdir`, `mkfs.ext4`,
+`e2fsck`, `resize2fs`, and the managed SSH clients before its first artifact
+request. KVM access repair additionally resolves `setfacl` or `usermod` and
+`id` before changing permissions. The privileged disk helper resolves its
+filesystem tools again after `sudo`. Setup launches from `/` with a cleared
+environment, fixed system `PATH`, and `LANG=C`/`LC_ALL=C`; curl also disables
+its default config file and receives only HTTPS proxy and no-proxy settings
+from the caller. Elevated programs remain subject to trusted sudoers and host
+package-manager configuration. Before package installation, setup checks the
+filesystem entries below `/etc/apt`, their symlink targets, and apt
+configuration include paths for root ownership and group/other writability.
+Private root-owned apt fragments are read through the resolved `cat` under
+the same bounded `sudo` launch path; their contents are not logged.
+Apt delegates its method helpers, `dpkg`, configured hooks, and package
+maintainer scripts to that system package policy; these indirect children are
+not a closed preflight family. Package installation passes only
+`DEBIAN_FRONTEND=noninteractive` through `sudo` in addition to the fixed
+launcher environment. These pathname checks do not authenticate
+downloaded artifacts or pin an executable inode through `exec`. For elevated
+launches, a nonzero `sudo` status can come from `sudo`, `timeout`, or the target;
+the outer status alone does not prove which process returned it.
 
 ## Secrets and how they cross into the guest
 
@@ -229,18 +259,24 @@ invariants:
   a private lock. Sudo runs the current executable through the parent's procfs
   executable link, which pins its inode even if its install pathname changes.
   Privileged unmounts use the kernel's no-follow flag on guest mountpoint names.
+  Disk replacement and failed-start directory removal stop if the rootfs mount
+  still has a distinct kernel mount ID.
   Atomic replacement assumes the trusted host user does not
   concurrently replace names inside the private directory. `limactl` accepts
   paths rather than inherited descriptors, so its own path resolution remains
   within the trusted host-tool boundary. Lima uses a private child umask, reseals disks after startup, and protects
   its coop directories separately from `data_dir`. See
   [private host storage](configuration.md#private-host-storage). A host
-  `~/.grok/auth.json` copied into the guest is `chmod 0600` after `scp`
-  (`backend.rs:restrict_guest_grok_auth`). A host omp `agent.db` credential store
-  and its `agent.db-wal` journal are `chmod 0600` after `scp`
+  `~/.grok/auth.json` copied into an open-mode guest is `chmod 0600` after
+  `scp` (`backend.rs:restrict_guest_grok_auth`). A host omp `agent.db`
+  credential store and its `agent.db-wal` journal copied into an open-mode
+  guest are `chmod 0600` after `scp`
   (`backend.rs:restrict_guest_omp_credentials`); an older guest journal is
-  removed first so it cannot be replayed onto the copied database. A host
-  pi `auth.json` is `chmod 0600` after `scp` (`backend.rs:copy_pi_config`).
+  removed first so it cannot be replayed onto the copied database. A host pi
+  `auth.json` copied into an open-mode guest is `chmod 0600` after `scp`
+  (`backend.rs:copy_pi_config`). Isolated bootstrap makes no new copy of
+  these credential stores and does not sanitize a copy retained on the guest
+  disk.
 - **Guest environment names never configure host tools.** `EnvForward` sends
   values under generated `COOP_SSH_ENV_<index>` aliases. A guest shell captures
   all aliases, removes them, and exports the original names before executing
@@ -328,6 +364,15 @@ invariants:
   is disabled unless the call site constructs a specific coop port or proxy
   forward. The `ssh coop-<name>` alias written for an operator is not a
   coop-owned process and remains subject to the operator's SSH configuration.
+- Lima resolves `limactl` through the shared host-tool validator from fixed system
+  and package-manager paths. Paths must be owned by root or the invoking user;
+  macOS `admin` (GID 80) group write is permitted for Homebrew compatibility.
+  Other group write and all world write remain forbidden. Lima retains its host
+  configuration, with a fixed helper `PATH`. The macOS Nix package instead
+  embeds its exact Lima and helper store paths at build time. That route trusts
+  Nix's immutable runtime closure rather than applying the generic ownership
+  checks to the build-user-writable store directory. It does not add a general
+  `/nix/store` search root or accept runtime path overrides.
 - An exact host-tool setting authorizes only the validated filesystem identity:
   coop does not attest its package provenance, hash, basename, or OpenSSH/rsync
   semantics. Resolution is pathname-based and does not pin an executable
@@ -369,6 +414,13 @@ invariants:
   that tag. Older untagged instances map to `legacy_tcp` for compatibility.
   This is control-plane independence, not host network isolation: the guest
   NIC, TAP, bridge, forwarding, NAT, and TCP SSH recovery listener remain.
+- A Firecracker instance in persisted `isolated` network mode is started with
+  no network interface and coop does not create its TAP. Control and managed
+  fixed-destination proxy forwards use SSH over vsock without a TCP fallback.
+  The composite persisted marker is rejected by prior releases. This prevents
+  guest Ethernet/IP egress through coop, but model request bodies still leave
+  through the selected host credential proxy and existing guest-disk secrets
+  are not sanitized by switching modes.
 - The guest SSH key (`<data_dir>/vm_key`, ed25519, **passphrase-less by
   design**) is a VM-access credential. Do not "harden" it with a passphrase
   (it must be used non-interactively), but do flag any change that exposes it
@@ -458,6 +510,14 @@ invariants:
   request bodies opaquely, so this does not isolate provider objects referenced
   by ID within an allowed request.
 
+  Its stdin startup document is capped at 64 KiB by both producer and consumer.
+  Host `cmd:` credential resolvers concurrently drain independently capped
+  stdout/stderr. They may wait for user-mediated authorization, but interruption
+  or overflow kills their transient process group and reaps the direct child.
+  Proxy and tunnel startup diagnostics are also bounded, and autonomous tunnel
+  setup retains a fixed deadline, preventing a configurable peer from turning
+  error capture into unbounded host allocation or pipe backpressure.
+
 - **The credential proxy is jailed (issue #411, slice 3).** `coop-proxy` holds
   the real credential and terminates connections the untrusted guest
   originates, so it is the feature's new attack surface; the jail bounds the
@@ -508,9 +568,15 @@ invariants:
     `sandbox-exec` is officially deprecated but still functional and has no CLI
     successor — a pragmatic, aging primitive.
 
-  These match the design's "Cross-platform hardening" note: the Firecracker
-  (Linux) story is the stronger one; Lima (macOS) is closable to near-parity
-  with Seatbelt, with the stated caveats.
+## Browser editor transport
+
+`coop editor --web` runs code-server, extensions, and terminals inside the VM,
+reducing exposure through the native host-editor integrations used by `coop editor`.
+Browser vulnerabilities remain part of the attack surface.
+
+Code-server's password login restricts access to the editor, and the host
+browser handles guest-controlled content under a fresh, session-specific
+`.localhost` origin.
 
 ## `coop update` trust chain
 
@@ -543,9 +609,9 @@ Self-update (`update.rs`) must preserve, in order:
    The bundle asset is fetched with a deliberately unauthenticated request
    (`curl_download(asset, dest, None)` in `update.rs`, `download_bundle` in
    `install.sh`) rather than through `download_asset` / `gh release download`,
-   which would re-attach the very credential this transport exists to avoid — a
-   SAML-restricted token would then 403 on the fetch and drop the chain back to
-   the API path. Keep both fetches credential-free. It is *not* offline:
+   which first attempts authenticated access. Direct anonymous retrieval avoids
+   unnecessary credential use and authorization failures. Keep both bundle
+   fetches credential-free. It is *not* offline:
    without `--custom-trusted-root`, `gh` still reaches `tuf-repo.github.com`
    and the Sigstore public-good CDN for the trust root (one-day cache) and
    fails if neither is reachable.
@@ -573,11 +639,17 @@ Self-update (`update.rs`) must preserve, in order:
    digest: moving a tag and rerunning the release workflow is not prevented
    by this policy.
 
-   A release that publishes no bundle asset — or one whose download fails, or
-   whose bundle is empty — falls back to the API path, where `gh` requires a
-   credential authorized for the org even though the store itself is
-   anonymously readable. `update.rs` and `install.sh` treat all three
-   identically, because for a client they are one situation: no bundle to read.
+   A release that publishes no bundle asset, or whose bundle download fails or
+   is empty, falls back to an anonymous request to the repository attestations
+   API keyed by the verified tarball's SHA-256 digest. The updater extracts
+   nonempty bundle objects into JSONL and runs the same pinned `gh --bundle`
+   verification. The installer uses `jq` for this extraction when available;
+   without `jq` it retains the authenticated `gh` API transport and explains
+   how to enable anonymous retrieval. If the anonymous API transfer fails, both
+   clients retain authenticated `gh` verification for private resources and
+   anonymous rate limits. Parsing and verification failures abort installation. The request asks for up to
+   100 attestations; verification fails closed if none of those satisfy the
+   signer policy.
    An empty bundle is
    rejected rather than passed through because `gh` before 2.56.0
    (cli/cli#9541) reports success on one, having verified nothing;
@@ -593,6 +665,15 @@ Self-update (`update.rs`) must preserve, in order:
    floor.
 5. Extraction with `tar -xzf --no-same-owner --no-same-permissions` (path-escape
    safe), then an atomic `rename`-over-self.
+
+Release metadata and asset downloads prefer the existing authenticated
+transport, then retry a failed transfer once anonymously. The installer can
+try both `gh` and an explicit token before its anonymous attempt. Since
+`gh release download` does not expose a structured HTTP status, transfer
+failures are retried without guessing whether they are authorization, rate
+limit, or network failures. Parsing and integrity failures are never retried.
+Partial asset files are removed before retrying. Curl's default config file
+is disabled so it cannot silently add authentication to an anonymous request.
 
 Production curl transfers restrict both initial and redirected protocols to
 HTTPS and retain curl's default refusal to forward authorization headers across
@@ -630,19 +711,19 @@ understanding the rationale; do flag a change that *widens* them:
   work around the minimal CI kernel (no nftables, no systemd-resolved). Guest
   config only; no host-side trust impact.
 
-## Stop-and-confirm checklist
+## Changes requiring explicit confirmation
 
-Stop and get explicit human confirmation before merging a change that:
+The following changes require explicit human confirmation before merge:
 
-- adds an outbound URL, a network listener, or an egress/`FORWARD`/NAT rule —
-  name the boundary it crosses and what authenticates it;
-- forwards a new secret into the guest, or makes an existing one persistent
-  inside the guest;
-- runs a host subprocess on tainted (guest-, project-, or fetch-derived)
-  bytes — inspect the full launch context above, including executable lookup,
-  environment, cwd, and tool configuration, as well as shell/argv handling;
-- writes a **host** filesystem path derived from tainted data — validate against
-  traversal first;
-- logs or traces tainted or secret content — that channel becomes an
-  exfiltration path;
-- softens any step of the `coop update` verification chain.
+- An outbound URL, network listener, or egress/`FORWARD`/NAT rule is added;
+  its boundary and authentication require review.
+- A new secret is forwarded into the guest, or an existing one becomes
+  persistent there.
+- A host subprocess receives tainted (guest-, project-, or fetch-derived)
+  input; the full launch context includes executable lookup, environment, cwd,
+  tool configuration, shell behavior, and arguments.
+- A host filesystem path is derived from tainted data; traversal and path
+  resolution require review.
+- Tainted or secret content enters logs or traces, creating an exfiltration
+  channel.
+- Any step of the `coop update` verification chain is weakened.

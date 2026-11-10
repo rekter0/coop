@@ -83,6 +83,12 @@ guest, so a command that reads a host secret manager does not resolve there;
 forward that key with `env_forward` instead. Without a host copy, sign in from
 the guest with `/login` inside `coop pi`.
 
+[Isolated Firecracker mode](firecracker-network-modes.md) suppresses the
+recognized raw provider keys and makes no new copy of `auth.json`; a copy
+retained on the guest disk from an earlier open boot is not removed. pi is
+unsupported there because it has no managed proxy path, so `coop pi` refuses
+to launch until the stopped VM is switched back to open networking.
+
 ### Config directory
 
 `config_dir` selects the host pi agent directory to overlay into the guest's

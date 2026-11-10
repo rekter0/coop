@@ -1,12 +1,19 @@
 # Getting Started
 
-coop runs Claude Code, Codex, Grok Build, omp, and pi inside isolated virtual machines. On Linux, it spins up Firecracker microVMs backed by KVM. On macOS, it uses Lima with Apple's Virtualization.framework. Each VM gets its own filesystem, network stack, and Docker daemon. Agent CLIs never touch your host.
+coop runs Claude Code, Codex, Grok Build, omp, and pi inside virtual machines. On
+Linux, it uses Firecracker microVMs backed by KVM; on macOS, it uses Lima with
+Apple's Virtualization.framework. Each VM has its own filesystem, network stack,
+and Docker daemon. Host resources remain accessible through features you choose,
+including [live mounts and file sync](workspaces.md),
+[direct credential forwarding](#agent-integration), and [host editors](editor.md).
+The optional [credential proxy](credential-proxy.md) keeps supported raw
+credentials on the host.
 
 ## Prerequisites
 
 **macOS (Lima backend)**
 
-- [Lima](https://github.com/lima-vm/lima) installed with `limactl` on your `PATH`
+- [Lima](https://github.com/lima-vm/lima) installed in a [supported system directory](backends.md#macos--lima)
   (`brew install lima`) — `coop setup` fails without it
 - Apple Silicon (arm64)
 - Rosetta 2 for x86_64 guests on Apple Silicon: `softwareupdate --install-rosetta`
@@ -17,7 +24,7 @@ coop runs Claude Code, Codex, Grok Build, omp, and pi inside isolated virtual ma
 - x86_64 or arm64 architecture (x86_64 is the primary test target; arm64 builds are available but untested)
 - `sudo` privileges (Firecracker uses jailer and TAP networking)
 - `curl`, `tar`, `e2fsprogs` (for `mkfs.ext4`, `resize2fs`)
-- Setup also checks for `setfacl` and `unsquashfs` on `PATH`, plus trusted resolved `ssh`, `scp`, and `rsync` clients. Automatic installation of missing tools requires `apt-get`; on non-FHS hosts, configure exact OpenSSH/rsync paths under `[ssh.host_tools]`. See [backend prerequisites](backends.md#prerequisites-1).
+- Setup also checks trusted system paths for `setfacl` and `unsquashfs`, plus resolved `ssh`, `scp`, and `rsync` clients. Automatic installation of missing tools requires a trusted system `apt-get`; on non-FHS hosts, configure exact OpenSSH/rsync paths under `[ssh.host_tools]`. See [backend prerequisites](backends.md#prerequisites-1).
 
 ## Install
 
@@ -46,13 +53,47 @@ gh attestation verify coop-<version>-<triple>.tar.gz --repo trailofbits/coop \
 ```
 
 Dropping `--bundle` makes `gh` fetch the attestation from the GitHub API
-instead, which it will only do when `gh` is logged in. `install.sh` and `coop
-update` use that API path themselves for releases published without a usable
-bundle.
+instead, which requires a GitHub login. For releases without a usable bundle,
+`coop update` fetches attestations anonymously by SHA-256 digest and verifies
+them locally with `--bundle`. `install.sh` does the same when `jq` is installed;
+without `jq` it retains the authenticated `gh` API path. Both clients also use
+that authenticated path if anonymous API access fails.
 Both paths require the release workflow at the selected tag (including its
 `v` prefix), with attestation generated on a GitHub-hosted runner. An older
 `gh` that does not support these flags fails verification; upgrade it before
 retrying.
+
+### Homebrew
+
+This repository also serves as a Homebrew tap:
+
+```sh
+brew tap trailofbits/coop https://github.com/trailofbits/coop
+brew install trailofbits/coop/coop
+```
+
+The formula builds `coop` and `coop-proxy` from release source, installs shell
+completions, and includes Lima on macOS. The host prerequisites above still
+apply, including Rosetta 2 for x86_64 guests on Apple Silicon. Run `coop setup`
+before first use.
+
+To upgrade:
+
+```sh
+brew update
+brew upgrade trailofbits/coop/coop
+```
+
+To uninstall, stop running VMs first. Homebrew preserves VM data and
+configuration. To delete the VMs too, run `coop destroy --all` with your usual
+configuration before removing the package:
+
+```sh
+brew uninstall trailofbits/coop/coop
+```
+
+Homebrew builds refuse `coop update` (including `--check`) and `coop uninstall`,
+and tell you to use the Homebrew commands above.
 
 ## Upgrading from v0.5.4
 
@@ -109,6 +150,8 @@ upgrade/removal, or remove that entry and reinstall with `.#coop`.
 
 On macOS, the package includes Lima and the host command-line tools used by
 coop, so `nix run . -- setup` does not require a separate Homebrew install.
+The package embeds Lima's executable and helper paths at build time; changing
+runtime `PATH` cannot redirect Lima lookup.
 The Apple Silicon and Rosetta prerequisites above still apply. On Linux,
 install the [host prerequisites](#prerequisites) separately and keep them on
 `PATH`. VM images are created by `coop setup`.
@@ -197,7 +240,7 @@ The guest runs as an unprivileged user (`ubuntu`, uid 1000, by default) with `~/
 
 ### Agent integration
 
-Forward your API keys and GitHub credentials into the guest:
+For direct agent authentication and host config imports, use this example:
 
 ```toml
 github = "auto"
@@ -235,9 +278,13 @@ GitHub auth is off by default. Set `github = "auto"` (or run `coop github setup-
 coop picks up `ANTHROPIC_API_KEY`, `XAI_API_KEY`, and, in the default Codex
 API-key mode, `OPENAI_API_KEY` from your environment automatically. Setting
 them explicitly under `claude.api_key`, `codex.api_key`, or `grok.api_key`
-also works, but environment variables are preferred.
-omp and pi read the same three keys; list any other provider key they need
-under `[omp] env_forward` or `[pi] env_forward`.
+also works, but environment variables are preferred. omp and pi read the same
+three keys; list any other provider key they need under `[omp] env_forward` or
+`[pi] env_forward`. To keep Anthropic or
+OpenAI credentials on the host, use the opt-in
+[credential proxy](credential-proxy.md). [Isolated Firecracker
+mode](firecracker-network-modes.md) requires the proxy for cloud access and
+suppresses direct credential forwarding.
 
 For Codex account or workspace access without OpenAI API billing, set
 `[codex] auth = "chatgpt"` and rebuild any old image with `coop setup
@@ -286,6 +333,9 @@ Skip confirmation prompts with `-y`:
 ```
 coop setup -y --profile python
 ```
+
+Setup otherwise defaults to no: empty input, end-of-file, and non-terminal
+stdin decline prompted actions. Use `--yes` explicitly in automation.
 
 Setup is idempotent. Rerunning with the same profiles skips completed work. Pass `--rebuild` to force a fresh template build.
 
@@ -424,9 +474,10 @@ coop grok
 ```
 
 coop launches `grok --always-approve --trust --cwd /workspace`. For permission
-prompts, pass `--ask` (coop passes `--permission-mode default`). A host
-`~/.grok/auth.json` is copied into the guest on boot. If you have not signed
-in on the host, use device-code auth (there is no browser in the guest):
+prompts, pass `--ask` (coop passes `--permission-mode default`). In open mode,
+a host `~/.grok/auth.json` is copied into the guest on boot; isolated mode
+makes no new auth-file copy. If you have not signed in on the host, use
+device-code auth (there is no browser in the guest):
 
 ```
 coop grok -- login --device-auth
@@ -569,7 +620,7 @@ coop images --delete python-dev
 |---------|-------------|
 | `coop validate` | Check config and prerequisites without changing anything |
 | `coop logs` | Stream VM serial console logs (`-f` to follow) |
-| `coop editor` | Open VS Code or Zed connected to the guest via SSH |
+| `coop editor` | Open VS Code/Zed over SSH, or a browser editor with `--web` |
 | `coop ssh-config` | Install a `coop-<name>` SSH alias for ad-hoc `ssh`/`scp`/`rsync` |
 | `coop resize --size +20` | Grow a stopped instance's disk by 20 GiB |
 | `coop resize --size 100` | Set a stopped instance's disk to 100 GiB |

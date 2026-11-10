@@ -17,6 +17,8 @@
   `--check` compares omp against its latest GitHub release. Existing images
   need `coop setup --rebuild`; existing VMs also need
   `coop restore <vm> --image <image> --reprovision` (or destroy/recreate).
+  In isolated Firecracker network mode omp is unsupported, like Grok Build:
+  `coop omp` refuses to launch and `agent.db` is not copied into the guest.
 - **pi** — `coop pi` launches [pi](https://github.com/earendil-works/pi)
   inside the guest with `--approve`, which trusts the project's `.pi/` files
   (pi has no per-tool prompts); `--ask` keeps pi's project-trust prompt, and
@@ -32,6 +34,8 @@
   `pi update`, and `--check` compares pi against its latest GitHub release.
   Existing images need `coop setup --rebuild`; existing VMs also need
   `coop restore <vm> --image <image> --reprovision` (or destroy/recreate).
+  In isolated Firecracker network mode pi is unsupported, like Grok Build:
+  `coop pi` refuses to launch and `auth.json` is not copied into the guest.
 - **`[readonly_mount]`** — a config section that shows one host directory,
   read-only, to every VM at `guest_path`, existing VMs included from their next
   start. On Linux/Firecracker coop rebuilds a read-only ext4 drive from the
@@ -69,6 +73,32 @@
   locale over SSH no longer triggers `bash: warning: setlocale: LC_ALL: cannot
   change locale` in every guest shell. Existing images pick it up on their
   next rebuild.
+
+## v0.9.2
+
+### Security
+
+- Harden the Firecracker control plane. Coop now starts Firecracker without
+  exposing its control API socket, safely handles stale sockets from older
+  versions, and offers an opt-in `vm.firecracker_control = "vsock"` mode that
+  keeps SSH control traffic off the guest network. Existing instances retain
+  their persisted transport, and older untagged instances remain on legacy
+  TCP.
+- Update Tokio to 1.54.1 to resolve RUSTSEC-2026-0386, and update the Rustls
+  certificate-validation dependencies.
+
+### Changed
+
+- Define storage and memory sizes in binary GiB and MiB. CLI inputs now accept
+  explicit `GiB` and `MiB` suffixes; legacy `G` and `g` disk suffixes continue
+  to mean GiB, while decimal and ambiguous suffixes are rejected.
+
+### Fixed
+
+- Preserve exact disk byte lengths when checking shrink operations and when
+  resizing or reprovisioning non-GiB-aligned images.
+- Recognize the trusted `sudo` installation path used by Ubuntu 26.04 CI while
+  retaining the existing ownership, permission, and executable checks.
 
 ## v0.9.1
 
@@ -564,8 +594,7 @@
   step, so the human and JSON outputs cannot drift; absence is
   `null`/`[]` rather than sentinel strings. For `devcontainer check` and
   `up`/`start --dry-run` the JSON payload goes to stdout while the human
-  report stays on stderr, so `… --json | jq` stays clean. See
-  `docs/json-output-design.md`.
+  report stays on stderr, so `… --json | jq` stays clean.
 
 ### Fixes
 

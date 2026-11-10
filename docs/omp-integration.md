@@ -83,6 +83,12 @@ the guest:
 coop omp -- login
 ```
 
+[Isolated Firecracker mode](firecracker-network-modes.md) suppresses the
+recognized raw provider keys and makes no new copy of `agent.db`; a copy
+retained on the guest disk from an earlier open boot is not removed. omp is
+unsupported there because it has no managed proxy path, so `coop omp` refuses
+to launch until the stopped VM is switched back to open networking.
+
 ### Config directory
 
 `config_dir` selects the host omp agent directory to overlay into the guest's

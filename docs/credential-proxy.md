@@ -1,14 +1,17 @@
 # Credential-injecting proxy (`[proxy]`)
 
-Status: **v1 — Anthropic (Claude Code) and OpenAI (Codex); Firecracker and
-Lima.** Opt-in; off by default. Design:
-[`design/issue-411-injecting-proxy.md`](design/issue-411-injecting-proxy.md).
+The proxy keeps Anthropic and OpenAI API keys, Claude setup tokens, and Codex
+workspace tokens on the host. It is opt-in, off by default, and supports
+Firecracker and Lima.
 
 ## What it does
 
-Without proxy mode, coop forwards the raw `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`
-into the guest as SSH `SendEnv` variables — a prompt-injected or rogue agent can
-read them from its own environment and, with egress open, exfiltrate them.
+With open networking and without proxy mode, coop forwards the raw
+`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` into the guest as SSH `SendEnv`
+variables — a prompt-injected or rogue agent can read them from its own
+environment and exfiltrate them. [Isolated Firecracker
+mode](firecracker-network-modes.md) suppresses direct credentials and requires
+the corresponding managed proxy for Claude or Codex.
 
 With proxy mode, the raw credential **never enters the guest**. coop runs a
 small host-side reverse proxy (`coop-proxy`) — one process per (VM, provider) —

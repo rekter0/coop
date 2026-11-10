@@ -14,6 +14,8 @@ set -euo pipefail
 #   --profile LIST   Comma-separated profiles to install (default: none)
 #   --name NAME      Instance name prefix (default: test-<pid>)
 #   --full           Run extended tests (workspace sync, multi-instance)
+#   --shard NAME     Run all (default), lifecycle, workspace, config, or features phases.
+#                    Named shards require --full and separate disposable hosts.
 #
 # Environment variables (override flags):
 #   TEST_BINARY            — Path to pre-built binary
@@ -31,6 +33,7 @@ BINARY="${TEST_BINARY:-}"
 PROFILES="${TEST_PROFILES:-python,node}"
 INSTANCE="${TEST_INSTANCE:-test-$$}"
 FULL="${TEST_FULL:-0}"
+SHARD=all
 SUITE_CONFIG=""
 # [readonly_mount] fixture shared by every suite VM (set up in main).
 READONLY_SRC=""
@@ -47,8 +50,13 @@ while [[ $# -gt 0 ]]; do
         --profile) PROFILES="$2"; shift 2 ;;
         --name)    INSTANCE="$2"; shift 2 ;;
         --full)    FULL=1;        shift ;;
+        --shard)
+            [[ $# -ge 2 ]] || { echo "--shard requires a name" >&2; exit 1; }
+            SHARD="$2"
+            shift 2
+            ;;
         --help|-h)
-            sed -n '3,19s/^# //p' "$0"
+            sed -n '3,21s/^# //p' "$0"
             exit 0
             ;;
         *)
@@ -57,6 +65,19 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "$SHARD" in
+    all) ;;
+    lifecycle|workspace|config|features)
+        [[ "$FULL" == 1 ]] || { echo "--shard requires --full" >&2; exit 1; }
+        ;;
+    *) echo "Unknown shard: $SHARD" >&2; exit 1 ;;
+esac
+
+if [[ "${COOP_TEST_REQUIRE_PROXY:-0}" == 1 && "$SHARD" != all && "$SHARD" != config ]]; then
+    echo "--require-proxy requires the all or config shard" >&2
+    exit 1
+fi
 
 if [[ -z "$BINARY" ]]; then
     echo "ERROR: --binary is required" >&2
@@ -197,6 +218,19 @@ assert_lima_headless() {
         pass "Lima stays headless $phase"
     else
         fail "Lima stays headless $phase" "video.display=${display:-missing}"
+    fi
+}
+
+# Stopped instances omit disk size from status; inspect the host image instead.
+host_disk_bytes() {
+    local inst="$1"
+    if [[ $(uname -s) == Darwin ]]; then
+        local dir="${LIMA_HOME:-$HOME/.lima}/coop-$inst"
+        local disk="$dir/disk"
+        [[ -e "$disk" ]] || disk="$dir/diffdisk"
+        stat -L -f %z "$disk"
+    else
+        stat -c %s "$HOME/.coop/instances/$inst/rootfs.ext4"
     fi
 }
 
@@ -381,7 +415,7 @@ test_completions() {
         _clap_complete_coop coop ""
         printf "%s\n" "${COMPREPLY[@]}"
     ' bash "$BINARY" 2>&1); then
-        for sub in shell claude destroy completions; do
+        for sub in shell claude destroy network completions; do
             if grep -Fxq "$sub" <<<"$dyn_out"; then
                 pass "generated bash completion offers \`$sub\`"
             else
@@ -396,7 +430,7 @@ test_completions() {
     # when called via the CompleteEnv protocol.
     if dyn_out=$(_CLAP_COMPLETE_INDEX=1 _CLAP_IFS=$'\013' \
                  COMPLETE=bash "$BINARY" -- coop "" 2>&1); then
-        for sub in shell claude destroy completions; do
+        for sub in shell claude destroy network completions; do
             if echo "$dyn_out" | tr $'\013' '\n' | grep -qx "$sub"; then
                 pass "dynamic completion offers \`$sub\`"
             else
@@ -434,6 +468,30 @@ test_running_vm_completions() {
         fi
     else
         fail "start completion exits 0" "exit code: $?, output: $candidates"
+    fi
+
+    if candidates=$(_CLAP_COMPLETE_INDEX=2 _CLAP_IFS=$'\013' \
+                    COMPLETE=bash "$BINARY" -- coop network "" 2>&1); then
+        if tr $'\013' '\n' <<<"$candidates" | grep -Fxq "$INSTANCE"; then
+            pass "network completion offers instance"
+        else
+            fail "network completion offers instance" "got: $candidates"
+        fi
+    else
+        fail "network instance completion exits 0" "exit code: $?, output: $candidates"
+    fi
+
+    if candidates=$(_CLAP_COMPLETE_INDEX=3 _CLAP_IFS=$'\013' \
+                    COMPLETE=bash "$BINARY" -- coop network "$INSTANCE" "" 2>&1); then
+        local completed
+        completed=$(tr $'\013' '\n' <<<"$candidates")
+        if grep -Fxq "open" <<<"$completed" && grep -Fxq "isolated" <<<"$completed"; then
+            pass "network mode completion offers the closed enum"
+        else
+            fail "network mode completion offers the closed enum" "got: $completed"
+        fi
+    else
+        fail "network mode completion exits 0" "exit code: $?, output: $candidates"
     fi
 }
 
@@ -898,7 +956,11 @@ test_list_running() {
         fail "list prints NAME/STATE header" "got: $HARNESS_OUT"
     fi
 
-    if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +running\$"; then
+    local expected_network="open"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        expected_network="n/a"
+    fi
+    if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +running +${expected_network}\$"; then
         pass "list shows instance as running"
     else
         fail "list shows instance as running" "got: $HARNESS_OUT"
@@ -906,7 +968,7 @@ test_list_running() {
 
     # `ls` alias resolves to the same command.
     if coop ls; then
-        if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +running\$"; then
+        if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +running +${expected_network}\$"; then
             pass "ls alias prints same output"
         else
             fail "ls alias prints same output" "got: $HARNESS_OUT"
@@ -993,6 +1055,16 @@ test_shell_connectivity() {
         pass "shell command output correct"
     else
         fail "shell command output correct" "got: $output"
+    fi
+
+    if output=$(printf 'coop-stdin-sentinel\n' | guest_exec sh -c 'IFS= read -r line; printf "%s" "$line"'); then
+        if [[ "$output" == "coop-stdin-sentinel" ]]; then
+            pass "shell command forwards piped stdin"
+        else
+            fail "shell command forwards piped stdin" "got: $output"
+        fi
+    else
+        fail "shell command forwards piped stdin" "stderr: $(guest_stderr)"
     fi
 }
 
@@ -2311,6 +2383,58 @@ test_codex_sandbox_bypass() {
     fi
 }
 
+test_program_status() {
+    echo ""
+    echo "=== Phase: agent program status ==="
+
+    if _timeout 90 python3 - "$BINARY" "$SUITE_CONFIG" "$INSTANCE" \
+        2>"$tmpdir/program-status-stderr" <<'PYSTATUS'
+import errno
+import os
+import pty
+import sys
+
+binary, config, instance = sys.argv[1:]
+for agent, app, args, final in (
+    ("claude", "claude-code", ["--help"], "done"),
+    ("codex", "codex", ["--help"], "done"),
+    ("grok", "grok-build", ["--help"], "done"),
+    ("omp", "omp", ["--help"], "done"),
+    ("pi", "pi", ["--help"], "done"),
+    ("codex", "codex", ["--not-a-real-flag"], "error"),
+):
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execv(binary, [binary, "--config", config, agent, instance, "--", *args])
+    output = bytearray()
+    try:
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > 1_048_576:
+                raise RuntimeError(f"{agent} produced too much output")
+    finally:
+        os.close(master)
+    os.waitpid(pid, 0)
+    start = f"\x1b]7501;state=working:app={app}\x1b\\".encode()
+    end = f"\x1b]7501;state={final}:app={app}\x1b\\".encode()
+    if start not in output or end not in output or output.index(start) >= output.index(end):
+        raise AssertionError(f"{agent} {args}: missing or unordered OSC 7501 reports")
+PYSTATUS
+    then
+        pass "Claude, Codex, Grok, omp, and pi report agent session status through a PTY"
+    else
+        fail "agent session status through a PTY" "$(cat "$tmpdir/program-status-stderr")"
+    fi
+}
+
 seed_codex_update_config() {
     # shellcheck disable=SC2016 # Keep the config and its snapshot inside the guest.
     guest_exec sh -c '
@@ -3449,6 +3573,525 @@ PYEOF
     coop ssh-config "$INSTANCE" --clean >/dev/null 2>&1 || true
 }
 
+# Exercise the structural no-NIC mode and both restart-gated transition
+# directions. The suite config uses vsock control and --no-agents keeps this
+# phase independent of real provider credentials while proving the structural
+# no-NIC state and representative control/file-transfer paths over vsock.
+test_firecracker_isolated_network_mode() {
+    echo ""
+    echo "=== Phase: Firecracker isolated network mode ==="
+
+    if [[ "$(uname -s)" != Linux ]]; then
+        if coop network "$INSTANCE" \
+            && [[ "$HARNESS_OUT" == *"unsupported (Lima)"* ]]; then
+            pass "Lima reports Firecracker network mode as unsupported"
+        else
+            fail "Lima reports Firecracker network mode as unsupported" \
+                "stdout=$HARNESS_OUT stderr=$HARNESS_ERR"
+        fi
+        if coop network "$INSTANCE" isolated; then
+            fail "Lima refuses Firecracker network mode changes" \
+                "command unexpectedly succeeded"
+        elif [[ "$HARNESS_ERR" == *"unsupported by the Lima backend"* ]]; then
+            pass "Lima refuses Firecracker network mode changes"
+        else
+            fail "Lima refuses Firecracker network mode changes" \
+                "stderr=$HARNESS_ERR"
+        fi
+        return
+    fi
+
+    local instance_dir="$HOME/.coop/instances/$INSTANCE"
+    local state="$instance_dir/instance.json"
+    local vm_config="$instance_dir/vm_config.json"
+    local tap_index tap marker output alias="coop-$INSTANCE"
+    tap_index=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["index"])' "$state")
+    tap="tap${tap_index}"
+    marker="isolated-mode-marker-$$"
+
+    local new_name="${INSTANCE}-isolated-new"
+    local new_cfg="$tmpdir/isolated-new-config.toml"
+    local new_ws="$tmpdir/isolated-new-workspace"
+    local isolated_grok_config="$tmpdir/isolated-grok-config"
+    local workspace_marker="isolated-workspace-sync-$$"
+    mkdir -p "$new_ws"
+    printf '%s\n' "$workspace_marker" > "$new_ws/host-sentinel.txt"
+    mkdir -p "$isolated_grok_config"
+    printf '%s\n' '{"access_token":"must-not-copy-while-isolated"}' \
+        > "$isolated_grok_config/auth.json"
+    cat > "$new_cfg" <<'CFGEOF'
+[grok]
+config_dir = "__ISOLATED_GROK_CONFIG__"
+
+[claude]
+github = "off"
+api_key = "sk-ant-isolated-direct-auth-must-not-forward"
+marketplaces = ["owner/pending-remote-marketplace"]
+
+[codex]
+api_key = "sk-isolated-direct-auth-must-not-forward"
+
+[vm]
+firecracker_control = "vsock"
+firecracker_network = "isolated"
+CFGEOF
+    sed -i.bak "s|__ISOLATED_GROK_CONFIG__|$isolated_grok_config|" "$new_cfg"
+    local pending_name="${new_name}-pending"
+    local pending_ws="$tmpdir/${pending_name}-workspace"
+    mkdir -p "$pending_ws"
+    if coop --config "$new_cfg" up "$pending_ws" --name "$pending_name"; then
+        fail "isolated pending remote install fails before VMM/network setup" \
+            "startup unexpectedly succeeded"
+    elif [[ "$HARNESS_ERR" == *"pending remote marketplace/plugin installation"* ]] \
+        && ! test -f "$HOME/.coop/instances/$pending_name/firecracker.pid"; then
+        local pending_tap=""
+        if test -f "$HOME/.coop/instances/$pending_name/instance.json"; then
+            local pending_index
+            pending_index=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["index"])' \
+                "$HOME/.coop/instances/$pending_name/instance.json")
+            pending_tap="tap${pending_index}"
+        fi
+        if [[ -z "$pending_tap" ]] || ! ip link show "$pending_tap" >/dev/null 2>&1; then
+            pass "isolated pending remote install fails before VMM/network setup"
+        else
+            fail "isolated pending remote install fails before VMM/network setup" \
+                "unexpected host link $pending_tap"
+        fi
+    else
+        fail "isolated pending remote install fails before VMM/network setup" \
+            "stderr=$HARNESS_ERR"
+    fi
+    coop --config "$new_cfg" destroy "$pending_name" >/dev/null 2>&1 || true
+
+    local git_name="${new_name}-git"
+    if coop --config "$new_cfg" up --git-repo https://example.com/owner/repo.git \
+        --name "$git_name" --no-agents --no-prompt; then
+        fail "isolated --git-repo fails before VMM/network setup" \
+            "startup unexpectedly succeeded"
+    elif [[ "$HARNESS_ERR" == *"--git-repo requires guest network access"* ]] \
+        && ! test -f "$HOME/.coop/instances/$git_name/firecracker.pid"; then
+        pass "isolated --git-repo fails before VMM/network setup"
+    else
+        fail "isolated --git-repo fails before VMM/network setup" "stderr=$HARNESS_ERR"
+    fi
+    coop --config "$new_cfg" destroy "$git_name" >/dev/null 2>&1 || true
+
+    if coop --config "$new_cfg" up "$new_ws" --name "$new_name" --no-agents; then
+        STARTED_INSTANCES+=("$new_name")
+        local new_state="$HOME/.coop/instances/$new_name/instance.json"
+        local new_vm_config="$HOME/.coop/instances/$new_name/vm_config.json"
+        local new_index new_tap
+        new_index=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["index"])' "$new_state")
+        new_tap="tap${new_index}"
+        if grep -q '"firecracker_control": "vsock_isolated"' "$new_state" \
+            && python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["network-interfaces"] == []' "$new_vm_config" \
+            && ! ip link show "$new_tap" >/dev/null 2>&1 \
+            && ip link show "$tap" >/dev/null 2>&1 \
+            && coop --config "$new_cfg" exec "$new_name" -- true \
+            && coop_exec true; then
+            pass "new configured isolated VM runs beside an open VM without its own TAP"
+        else
+            fail "new configured isolated VM runs beside an open VM without its own TAP" \
+                "isolated tap=$new_tap; open tap=$tap"
+        fi
+        if coop --config "$new_cfg" exec "$new_name" -- \
+            grep -Fx "$workspace_marker" /workspace/host-sentinel.txt; then
+            pass "initial workspace sync reaches an isolated VM over vsock"
+        else
+            fail "initial workspace sync reaches an isolated VM over vsock" \
+                "stdout=$HARNESS_OUT stderr=$HARNESS_ERR"
+        fi
+        if coop --config "$new_cfg" network "$new_name" \
+            && [[ "$HARNESS_OUT" == *"Network:  isolated"* ]] \
+            && [[ "$HARNESS_OUT" == *"State:    running"* ]]; then
+            pass "network query reports isolated selection and running state"
+        else
+            fail "network query reports isolated selection and running state" \
+                "stdout=$HARNESS_OUT stderr=$HARNESS_ERR"
+        fi
+        if coop --config "$new_cfg" exec "$new_name" -- env \
+            && ! echo "$HARNESS_OUT" | grep -Eq \
+                '^(ANTHROPIC_API_KEY|OPENAI_API_KEY|XAI_API_KEY|GITHUB_TOKEN|GH_TOKEN)=' \
+            && coop --config "$new_cfg" exec "$new_name" -- \
+                test ! -e /home/ubuntu/.grok/auth.json; then
+            pass "isolated direct-auth credentials and Grok auth are absent from the guest"
+        else
+            fail "isolated direct-auth credentials and Grok auth are absent from the guest" \
+                "guest env leaked a provider credential"
+        fi
+        if coop --config "$new_cfg" claude "$new_name" -- --version; then
+            fail "isolated Claude direct-auth launch requires a proxy" \
+                "launch unexpectedly succeeded"
+        elif [[ "$HARNESS_ERR" == *"requires a configured anthropic credential proxy"* ]]; then
+            pass "isolated Claude direct-auth launch requires a proxy"
+        else
+            fail "isolated Claude direct-auth launch requires a proxy" "stderr=$HARNESS_ERR"
+        fi
+        if coop --config "$new_cfg" codex "$new_name" -- --version; then
+            fail "isolated Codex direct-auth launch requires a proxy" \
+                "launch unexpectedly succeeded"
+        elif [[ "$HARNESS_ERR" == *"requires a configured openai credential proxy"* ]]; then
+            pass "isolated Codex direct-auth launch requires a proxy"
+        else
+            fail "isolated Codex direct-auth launch requires a proxy" "stderr=$HARNESS_ERR"
+        fi
+
+        local isolated_snapshot="${new_name}-snapshot"
+        if coop --config "$new_cfg" stop "$new_name" \
+            && coop --config "$new_cfg" commit "$new_name" --image "$isolated_snapshot" \
+            && grep -q '"firecracker_control": "vsock_isolated"' "$new_state" \
+            && coop --config "$new_cfg" restore "$new_name" --image "$isolated_snapshot" \
+            && grep -q '"firecracker_control": "vsock_isolated"' "$new_state" \
+            && coop --config "$new_cfg" restore "$new_name" --image "$isolated_snapshot" \
+                --reprovision --no-agents --no-prompt -y \
+            && grep -q '"firecracker_control": "vsock_isolated"' "$new_state" \
+            && ! ip link show "$new_tap" >/dev/null 2>&1 \
+            && coop --config "$new_cfg" exec "$new_name" -- \
+                sh -c '! ip link show eth0 >/dev/null 2>&1'; then
+            pass "commit, restore, and reprovision preserve isolated instance state"
+        else
+            fail "commit, restore, and reprovision preserve isolated instance state" \
+                "state=$(cat "$new_state" 2>/dev/null); stderr=$HARNESS_ERR"
+        fi
+
+        local isolated_pid isolated_exited=0
+        isolated_pid=$(cat "$HOME/.coop/instances/$new_name/firecracker.pid" 2>/dev/null || true)
+        if [[ -n "$isolated_pid" ]] && sudo -n kill -9 "$isolated_pid"; then
+            for _ in {1..50}; do
+                if ! sudo -n kill -0 "$isolated_pid" 2>/dev/null; then
+                    isolated_exited=1
+                    break
+                fi
+                sleep 0.1
+            done
+        fi
+        if [[ "$isolated_exited" -eq 1 ]] \
+            && coop --config "$new_cfg" stop "$new_name" \
+            && coop --config "$new_cfg" start "$new_name" --no-agents \
+            && grep -q '"firecracker_control": "vsock_isolated"' "$new_state" \
+            && ! ip link show "$new_tap" >/dev/null 2>&1 \
+            && coop --config "$new_cfg" exec "$new_name" -- true; then
+            pass "isolated state recovers after abrupt VMM loss and stale runtime cleanup"
+        else
+            fail "isolated state recovers after abrupt VMM loss and stale runtime cleanup" \
+                "pid=${isolated_pid:-missing} exited=$isolated_exited stderr=$HARNESS_ERR"
+        fi
+
+        local from_snapshot="${new_name}-from-snapshot"
+        local open_cfg="$tmpdir/isolated-snapshot-open-config.toml"
+        local from_snapshot_ws="$tmpdir/${from_snapshot}-workspace"
+        mkdir -p "$from_snapshot_ws"
+        sed 's/firecracker_network = "isolated"/firecracker_network = "open"/' \
+            "$new_cfg" > "$open_cfg"
+        if coop --config "$open_cfg" up "$from_snapshot_ws" --name "$from_snapshot" \
+            --image "$isolated_snapshot" --no-agents \
+            && grep -q '"firecracker_control": "vsock"' \
+                "$HOME/.coop/instances/$from_snapshot/instance.json"; then
+            STARTED_INSTANCES+=("$from_snapshot")
+            pass "committed image does not make a new instance intrinsically isolated"
+        else
+            fail "committed image does not make a new instance intrinsically isolated" \
+                "stderr=$HARNESS_ERR"
+        fi
+        coop --config "$open_cfg" destroy "$from_snapshot" >/dev/null 2>&1 || true
+        untrack_instance "$from_snapshot"
+
+        local cleanup_fail_cfg="$tmpdir/isolated-cleanup-fail-config.toml"
+        cp "$new_cfg" "$cleanup_fail_cfg"
+        cat >> "$cleanup_fail_cfg" <<'CFGEOF'
+
+[network.host_tools]
+sudo = "/bin/false"
+CFGEOF
+        if coop --config "$new_cfg" stop "$new_name" \
+            && sudo ip tuntap add dev "$new_tap" mode tap user "$(id -un)" \
+            && sudo ip link set "$new_tap" up \
+            && ! coop --config "$cleanup_fail_cfg" network "$new_name" open \
+            && grep -q '"firecracker_control": "vsock_isolated"' "$new_state" \
+            && ip link show "$new_tap" >/dev/null 2>&1; then
+            pass "cleanup failure preserves prior isolated mode and stale resource"
+        else
+            fail "cleanup failure preserves prior isolated mode and stale resource" \
+                "state=$(cat "$new_state" 2>/dev/null); stderr=$HARNESS_ERR"
+        fi
+        if coop --config "$new_cfg" stop "$new_name" \
+            && ! ip link show "$new_tap" >/dev/null 2>&1 \
+            && coop --config "$new_cfg" start "$new_name" --no-agents; then
+            pass "retry recovers after transition cleanup failure"
+        else
+            fail "retry recovers after transition cleanup failure" "stderr=$HARNESS_ERR"
+        fi
+
+        local setup_fail_cfg="$tmpdir/isolated-setup-fail-config.toml"
+        cp "$new_cfg" "$setup_fail_cfg"
+        cat >> "$setup_fail_cfg" <<'CFGEOF'
+
+[network.host_tools]
+bridge = "/bin/false"
+CFGEOF
+        if coop --config "$setup_fail_cfg" network "$new_name" open --restart --no-agents; then
+            fail "target network setup failure leaves requested mode stopped" \
+                "transition unexpectedly succeeded"
+        elif grep -q '"firecracker_control": "vsock"' "$new_state" \
+            && ! test -f "$HOME/.coop/instances/$new_name/firecracker.pid"; then
+            pass "target network setup failure leaves requested mode stopped"
+        else
+            fail "target network setup failure leaves requested mode stopped" \
+                "state=$(cat "$new_state" 2>/dev/null); stderr=$HARNESS_ERR"
+        fi
+        coop --config "$new_cfg" stop "$new_name" >/dev/null 2>&1 || true
+        if coop --config "$new_cfg" network "$new_name" isolated \
+            && coop --config "$new_cfg" start "$new_name" --no-agents; then
+            pass "recover isolated VM after target setup failure"
+        else
+            fail "recover isolated VM after target setup failure" "stderr=$HARNESS_ERR"
+        fi
+
+        local boot_fail_cfg="$tmpdir/isolated-boot-fail-config.toml"
+        cp "$new_cfg" "$boot_fail_cfg"
+        sed -i.bak '1i\
+firecracker_bin = "/bin/false"\
+' "$boot_fail_cfg"
+        if coop --config "$boot_fail_cfg" network "$new_name" open --restart --no-agents; then
+            fail "target VMM boot failure leaves requested mode stopped and cleaned" \
+                "transition unexpectedly succeeded"
+        elif grep -q '"firecracker_control": "vsock"' "$new_state" \
+            && ! test -f "$HOME/.coop/instances/$new_name/firecracker.pid" \
+            && ! ip link show "$new_tap" >/dev/null 2>&1; then
+            pass "target VMM boot failure leaves requested mode stopped and cleaned"
+        else
+            fail "target VMM boot failure leaves requested mode stopped and cleaned" \
+                "state=$(cat "$new_state" 2>/dev/null); stderr=$HARNESS_ERR"
+        fi
+        if coop --config "$new_cfg" network "$new_name" isolated \
+            && coop --config "$new_cfg" start "$new_name" --no-agents \
+            && coop --config "$new_cfg" exec "$new_name" -- \
+                sudo systemctl disable --now coop-vsock-ssh.socket; then
+            pass "prepare isolated vsock-readiness failure"
+        else
+            fail "prepare isolated vsock-readiness failure" "stderr=$HARNESS_ERR"
+        fi
+        if coop --config "$new_cfg" network "$new_name" open --restart --no-agents; then
+            fail "target vsock readiness failure leaves requested mode stopped and cleaned" \
+                "transition unexpectedly succeeded"
+        elif grep -q '"firecracker_control": "vsock"' "$new_state" \
+            && ! test -f "$HOME/.coop/instances/$new_name/firecracker.pid" \
+            && ! ip link show "$new_tap" >/dev/null 2>&1; then
+            pass "target vsock readiness failure leaves requested mode stopped and cleaned"
+        else
+            fail "target vsock readiness failure leaves requested mode stopped and cleaned" \
+                "state=$(cat "$new_state" 2>/dev/null); stderr=$HARNESS_ERR"
+        fi
+        coop --config "$new_cfg" network "$new_name" isolated >/dev/null 2>&1 || true
+        coop --config "$new_cfg" destroy "$new_name" >/dev/null 2>&1 || true
+        if ! test -e "$HOME/.coop/instances/$new_name" \
+            && ! ip link show "$new_tap" >/dev/null 2>&1; then
+            pass "destroy cleans an instance whose persisted selection is isolated"
+        else
+            fail "destroy cleans an instance whose persisted selection is isolated" \
+                "instance directory or TAP remains"
+        fi
+        coop --config "$new_cfg" images --delete "$isolated_snapshot" >/dev/null 2>&1 || true
+    else
+        fail "new configured isolated VM runs beside an open VM without its own TAP" \
+            "stderr=$HARNESS_ERR"
+    fi
+
+    if coop network \
+        && [[ "$HARNESS_OUT" == *"Instance: $INSTANCE"* ]] \
+        && [[ "$HARNESS_OUT" == *"Network:  open"* ]] \
+        && [[ "$HARNESS_OUT" == *"State:    running"* ]]; then
+        pass "network query auto-resolves the sole open instance"
+    elif [[ "$HARNESS_ERR" == *"Multiple instances exist"* ]]; then
+        skip "network query auto-resolves the sole open instance" \
+            "other instances exist on the shared test host"
+    else
+        fail "network query auto-resolves the sole open instance" \
+            "stdout=$HARNESS_OUT stderr=$HARNESS_ERR"
+    fi
+
+    local restart_preflight_cfg="$tmpdir/isolated-restart-preflight-config.toml"
+    cat > "$restart_preflight_cfg" <<CFGEOF
+[grok]
+config_dir = "$tmpdir/does-not-exist-for-network-preflight"
+CFGEOF
+    if coop --config "$restart_preflight_cfg" network "$INSTANCE" isolated \
+        --restart --no-agents; then
+        fail "network restart boot preflight refuses before stopping the running VM" \
+            "transition unexpectedly succeeded"
+    elif grep -q '"firecracker_control": "vsock"' "$state" \
+        && guest_exec true; then
+        pass "network restart boot preflight refuses before stopping the running VM"
+    else
+        fail "network restart boot preflight refuses before stopping the running VM" \
+            "state=$(cat "$state" 2>/dev/null); stderr=$HARNESS_ERR"
+    fi
+
+    if guest_exec sh -c "printf '%s' '$marker' > ./isolated-mode-marker" \
+        && coop stop "$INSTANCE" \
+        && sudo ip tuntap add dev "$tap" mode tap user "$(id -un)" \
+        && sudo ip link set "$tap" up \
+        && coop network "$INSTANCE" isolated \
+        && ! ip link show "$tap" >/dev/null 2>&1 \
+        && coop start "$INSTANCE" --no-agents; then
+        pass "stopped transition needs no proxy and removes a stale prior-mode TAP"
+    else
+        fail "stopped transition needs no proxy and removes a stale prior-mode TAP" \
+            "coop stderr: $HARNESS_ERR; guest stderr: $(guest_stderr)"
+        sudo ip link del "$tap" >/dev/null 2>&1 || true
+        return
+    fi
+
+    if grep -q '"firecracker_control": "vsock_isolated"' "$state" \
+        && python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["network-interfaces"] == []' "$vm_config"; then
+        pass "isolated state is downgrade-rejecting and Firecracker config has no NIC"
+    else
+        fail "isolated state is downgrade-rejecting and Firecracker config has no NIC" \
+            "state=$(cat "$state" 2>/dev/null); config=$(cat "$vm_config" 2>/dev/null)"
+    fi
+
+    if ! ip link show "$tap" >/dev/null 2>&1; then
+        pass "isolated start creates no per-instance TAP"
+    else
+        fail "isolated start creates no per-instance TAP" "host link $tap exists"
+    fi
+
+    if guest_exec sh -c \
+        "ip link show lo >/dev/null && ! ip link show eth0 >/dev/null 2>&1 && ! ip route show default | grep -q ."; then
+        pass "isolated guest has loopback but no eth0 or default route"
+    else
+        fail "isolated guest has loopback but no eth0 or default route" \
+            "stderr: $(guest_stderr)"
+    fi
+
+    if guest_exec sh -c \
+        "! timeout 5 curl -kfsS https://1.1.1.1 >/dev/null 2>&1 \
+         && ! getent hosts example.com >/dev/null 2>&1 \
+         && ! ip route get 172.16.0.1 >/dev/null 2>&1 \
+         && ! python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"1.1.1.1\", 53))' >/dev/null 2>&1"; then
+        pass "isolated guest public-IP, UDP, DNS, and host-address probes fail"
+    else
+        fail "isolated guest public-IP, UDP, DNS, and host-address probes fail" \
+            "stderr: $(guest_stderr)"
+    fi
+
+    if output=$(coop_exec printf isolated-exec-ok) && [[ "$output" == "isolated-exec-ok" ]] \
+        && output=$(guest_exec cat ./isolated-mode-marker) && [[ "$output" == "$marker" ]]; then
+        pass "exec and persistent disk state survive the isolated restart over vsock"
+    else
+        fail "exec and persistent disk state survive the isolated restart over vsock" \
+            "output=$output; stderr: $(guest_stderr)"
+    fi
+    printf 'isolated-rsync-ok\n' > "$tmpdir/isolated-rsync.txt"
+    if coop ssh-config "$INSTANCE" \
+        && _timeout 30 rsync -a "$tmpdir/isolated-rsync.txt" "$alias:./isolated-rsync.txt" \
+        2>"$tmpdir/isolated-rsync-stderr" \
+        && output=$(guest_exec cat ./isolated-rsync.txt) \
+        && [[ "$output" == "isolated-rsync-ok" ]]; then
+        pass "rsync works through the isolated vsock target"
+    else
+        fail "rsync works through the isolated vsock target" \
+            "output=$output; stderr=$(cat "$tmpdir/isolated-rsync-stderr" 2>/dev/null)"
+    fi
+
+    local guest_http_port=18767 host_forward_port local_forward_pid
+    host_forward_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+    guest_exec sh -c "cat > /tmp/isolated-forward.py <<'PYEOF'
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', $guest_http_port))
+s.listen(1)
+c, _ = s.accept()
+c.recv(65536)
+body = b'isolated-forward-ok'
+c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s' % (len(body), body))
+c.close()
+PYEOF
+nohup python3 /tmp/isolated-forward.py >/tmp/isolated-forward.log 2>&1 &" || true
+    ssh -N -o ExitOnForwardFailure=yes \
+        -L "127.0.0.1:${host_forward_port}:127.0.0.1:${guest_http_port}" \
+        "$alias" >"$tmpdir/isolated-forward-out" 2>&1 &
+    local_forward_pid=$!
+    sleep 1
+    if output=$(curl -fsS --max-time 5 "http://127.0.0.1:${host_forward_port}/") \
+        && [[ "$output" == "isolated-forward-ok" ]]; then
+        pass "local forwarding works through the isolated vsock target"
+    else
+        fail "local forwarding works through the isolated vsock target" \
+            "output=$output; ssh=$(cat "$tmpdir/isolated-forward-out" 2>/dev/null)"
+    fi
+    kill "$local_forward_pid" 2>/dev/null || true
+    wait "$local_forward_pid" 2>/dev/null || true
+
+    if coop ssh-config "$INSTANCE" \
+        && grep -A12 -F "# coop START $alias" "$HOME/.ssh/config" \
+            | grep -q 'ProxyCommand .*__vsock-proxy'; then
+        pass "isolated generated SSH config retains the vsock ProxyCommand"
+    else
+        fail "isolated generated SSH config retains the vsock ProxyCommand" \
+            "stderr: $HARNESS_ERR"
+    fi
+    printf 'isolated-scp-ok\n' > "$tmpdir/isolated-scp.txt"
+    if _timeout 30 scp "$tmpdir/isolated-scp.txt" "$alias:/tmp/isolated-scp.txt" \
+        2>"$tmpdir/isolated-scp-stderr" \
+        && output=$(guest_exec cat /tmp/isolated-scp.txt) \
+        && [[ "$output" == "isolated-scp-ok" ]]; then
+        pass "SCP works through the isolated vsock target"
+    else
+        fail "SCP works through the isolated vsock target" \
+            "output=$output; stderr=$(cat "$tmpdir/isolated-scp-stderr" 2>/dev/null)"
+    fi
+
+    if coop status "$INSTANCE" --json \
+        && grep -q '"network": "isolated"' <<<"$HARNESS_OUT" \
+        && coop list --json \
+        && grep -q '"network": "isolated"' <<<"$HARNESS_OUT"; then
+        pass "status and list JSON report the stable isolated enum"
+    else
+        fail "status and list JSON report the stable isolated enum" \
+            "stdout: $HARNESS_OUT; stderr: $HARNESS_ERR"
+    fi
+
+    if coop network "$INSTANCE" open; then
+        fail "running transition without --restart refuses before mutation" \
+            "command unexpectedly succeeded"
+    elif grep -q '"firecracker_control": "vsock_isolated"' "$state" \
+        && guest_exec true; then
+        pass "running transition without --restart refuses before mutation"
+    else
+        fail "running transition without --restart refuses before mutation" \
+            "state=$(cat "$state" 2>/dev/null); stderr=$HARNESS_ERR"
+    fi
+
+    if coop network "$INSTANCE" open --restart --no-agents \
+        && guest_exec sh -c "test \"\$(cat ./isolated-mode-marker)\" = '$marker'" \
+        && guest_exec curl -fsS --max-time 15 https://example.com >/dev/null; then
+        pass "transition to open preserves disk state and restores ordinary egress"
+    else
+        fail "transition to open preserves disk state and restores ordinary egress" \
+            "coop stderr: $HARNESS_ERR; guest stderr: $(guest_stderr)"
+    fi
+
+    if coop network "$INSTANCE" isolated --restart --no-agents \
+        && coop stop "$INSTANCE" \
+        && coop start "$INSTANCE" --no-agents \
+        && guest_exec sh -c "! ip link show eth0 >/dev/null 2>&1 && ! ip route show default | grep -q ."; then
+        pass "isolated selection persists across an independent stop/start"
+    else
+        fail "isolated selection persists across an independent stop/start" \
+            "coop stderr: $HARNESS_ERR; guest stderr: $(guest_stderr)"
+    fi
+
+    if coop network "$INSTANCE" open --restart --no-agents; then
+        pass "restore open networking for subsequent integration phases"
+    else
+        fail "restore open networking for subsequent integration phases" \
+            "stderr: $HARNESS_ERR"
+    fi
+    coop ssh-config "$INSTANCE" --clean >/dev/null 2>&1 || true
+}
+
 # Old instance.json files have no firecracker_control field and must continue
 # to select TCP without being rewritten merely because the instance was read.
 # Reuse the primary image/disk to keep this compatibility proof bounded.
@@ -3764,7 +4407,11 @@ test_list_stopped() {
         fail "list exits 0 after stop" "exit code: $?"
     fi
 
-    if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +stopped\$"; then
+    local expected_network="open"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        expected_network="n/a"
+    fi
+    if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +stopped +${expected_network}\$"; then
         pass "list shows instance as stopped"
     else
         fail "list shows instance as stopped" "got: $HARNESS_OUT"
@@ -3835,25 +4482,16 @@ test_status_stopped() {
     fi
 }
 
-test_resize_status() {
+test_resize_disk_size() {
     echo ""
-    echo "=== Phase: resize updates status disk size ==="
+    echo "=== Phase: resize updates disk size ==="
 
-    # Get current disk size from status (instance is stopped).
-    # Firecracker status requires a running VM and doesn't show
-    # "Disk: N GiB", so skip this test if status fails or the
-    # disk line is absent (Lima-only feature).
-    if ! coop status "$INSTANCE" 2>/dev/null; then
-        skip "resize updates status disk size" "status unavailable for stopped instance"
+    local old_bytes old_disk
+    if ! old_bytes=$(host_disk_bytes "$INSTANCE"); then
+        fail "inspect disk before resize" "host image size unavailable"
         return
     fi
-    local old_disk
-    old_disk=$(echo "$HARNESS_OUT" | sed -n 's/.*Disk: \([0-9][0-9]*\) GiB.*/\1/p' | head -1)
-    if [[ -z "$old_disk" || "$old_disk" -eq 0 ]]; then
-        skip "resize updates status disk size" "status does not report disk GiB"
-        return
-    fi
-    pass "status shows disk before resize (${old_disk} GiB)"
+    old_disk=$((old_bytes / 1073741824))
 
     if coop resize "$INSTANCE" --size 1GB; then
         fail "resize rejects decimal GB suffix" "accepted 1GB"
@@ -3877,19 +4515,17 @@ test_resize_status() {
         return
     fi
 
-    # Verify status now reports the larger size
-    if coop status "$INSTANCE" 2>/dev/null; then
-        local new_disk
-        new_disk=$(echo "$HARNESS_OUT" | sed -n 's/.*Disk: \([0-9][0-9]*\) GiB.*/\1/p' | head -1)
-        local expected_disk=$(( old_disk + 1 ))
+    local new_disk
+    if new_disk=$(host_disk_bytes "$INSTANCE"); then
+        local expected_disk=$((old_bytes + 1073741824))
         if [[ "$new_disk" -eq "$expected_disk" ]]; then
-            pass "status reflects resized disk (${new_disk} GiB)"
+            pass "disk grew by 1 GiB"
         else
-            fail "status reflects resized disk" \
-                "expected ${expected_disk} GiB, got ${new_disk} GiB"
+            fail "disk grew by 1 GiB" \
+                "expected $expected_disk bytes, got $new_disk bytes"
         fi
     else
-        fail "status after resize" "exit code: $?"
+        fail "inspect disk after resize" "host image size unavailable"
     fi
 }
 
@@ -3941,6 +4577,41 @@ test_resize_retry_firecracker() {
     else
         fail "same-size retry grows the ext4 filesystem" \
             "fs=$after_bytes image=$target_bytes"
+    fi
+}
+
+test_resize_disk_start() {
+    echo ""
+    echo "=== Phase: disk-only resize starts the instance ==="
+
+    if coop resize "$INSTANCE" --size +1G --start; then
+        pass "disk-only resize --start exits 0"
+    else
+        fail "disk-only resize --start exits 0" "exit code: $?"
+        return
+    fi
+
+    if coop status "$INSTANCE" 2>/dev/null &&
+        [[ "$HARNESS_OUT" == *"running"* || "$HARNESS_OUT" == *"Running"* ]]; then
+        pass "instance is running after disk-only resize --start"
+        if [[ $(uname -s) == Darwin ]]; then
+            local disk_bytes
+            if disk_bytes=$(host_disk_bytes "$INSTANCE") &&
+                [[ "$HARNESS_OUT" == *"Disk: "*" ($disk_bytes bytes)"* ]]; then
+                pass "status reflects resized disk"
+            else
+                fail "status reflects resized disk" "status does not match host image size"
+            fi
+        fi
+    else
+        fail "instance is running after disk-only resize --start" \
+            "status unavailable for running instance"
+    fi
+
+    if coop stop "$INSTANCE" >/dev/null 2>&1; then
+        pass "stop after disk-only resize --start exits 0"
+    else
+        fail "stop after disk-only resize --start exits 0" "exit code: $?"
     fi
 }
 
@@ -4552,8 +5223,6 @@ test_restore_reprovision() {
     # Grow the disk first, so the reprovision has a non-template size to carry
     # across the swap. `restore_disk` copies the template, which is smaller,
     # so a reprovision that skipped the re-grow would shrink the instance back.
-    # As in test_resize_status, the "Disk: N GiB" line is Lima-only, so an
-    # absent value degrades to a skip rather than a spurious failure.
     local disk_before=""
     if coop stop "$INSTANCE"; then
         pass "stop before disk grow exits 0"
@@ -4563,11 +5232,13 @@ test_restore_reprovision() {
     fi
     if coop resize "$INSTANCE" --size +1G; then
         pass "grow disk before reprovision exits 0"
-        if coop status "$INSTANCE" 2>/dev/null; then
-            disk_before=$(echo "$HARNESS_OUT" | sed -n 's/.*Disk: \([0-9][0-9]*\) GiB.*/\1/p' | head -1)
+        if ! disk_before=$(host_disk_bytes "$INSTANCE"); then
+            fail "inspect disk before reprovision" "host image size unavailable"
+            return
         fi
     else
         fail "grow disk before reprovision exits 0" "exit code: $?; stderr: $HARNESS_ERR"
+        return
     fi
     # Not `|| true`: a failed restart silently sends the reprovision down the
     # already-stopped branch instead of the running one, and the phase would
@@ -4753,24 +5424,17 @@ PYEOF
     # A `coop resize --size` must survive the wipe: the image the disk is
     # restored from may be smaller, so the reprovision may have to re-grow it.
     local disk_after=""
-    if coop status "$INSTANCE" 2>/dev/null; then
-        disk_after=$(echo "$HARNESS_OUT" | sed -n 's/.*Disk: \([0-9][0-9]*\) GiB.*/\1/p' | head -1)
-    fi
-    if [[ -z "$disk_before" || -z "$disk_after" ]]; then
-        skip "disk size preserved across reprovision" "status does not report disk GiB"
-    elif [[ "$disk_after" -ge "$disk_before" ]]; then
-        pass "disk size preserved across reprovision (${disk_after} GiB)"
+    if ! disk_after=$(host_disk_bytes "$INSTANCE"); then
+        fail "inspect disk after reprovision" "host image size unavailable"
+    elif [[ "$disk_after" -eq "$disk_before" ]]; then
+        pass "disk size preserved across reprovision ($disk_after bytes)"
     else
         fail "disk size preserved across reprovision" \
-            "before=${disk_before} GiB after=${disk_after} GiB (the reprovision shrank the disk)"
+            "before=$disk_before bytes after=$disk_after bytes"
     fi
 
-    # `coop status` reports the host image file's size, which `resize_disk`
-    # changes with `truncate` (and a matching lima.yaml `disk:`) — the guest
-    # filesystem only grows
-    # when the guest expands the partition on boot. So the host-side check
-    # above cannot tell a real re-grow from a shrunken guest. Compare what the
-    # guest itself sees, in 1K blocks.
+    # A larger host image can still contain a shrunken guest filesystem.
+    # Compare what the guest itself sees, in 1K blocks.
     local guest_fs_after=""
     guest_fs_after=$(coop_exec sh -c "df -Pk / | awk 'NR==2 {print \$2}'") || guest_fs_after=""
     if [[ -z "$guest_fs_before" || -z "$guest_fs_after" ]]; then
@@ -5946,96 +6610,6 @@ test_multi_instance() {
     untrack_instance "$inst_b"
 }
 
-# ── Named images test (--full only) ──────────────────────────
-
-test_named_images() {
-    echo ""
-    echo "=== Phase: named images ==="
-
-    # Build a second image with a different name
-    local img_name="test-img-$$"
-    if coop setup -y --image "$img_name"; then
-        pass "setup --image $img_name exits 0"
-    else
-        fail "setup --image $img_name exits 0" "exit code: $?"
-        echo "stderr: $HARNESS_ERR"
-        return
-    fi
-
-    # List images — should show both default and the new one
-    if coop images; then
-        if echo "$HARNESS_OUT" | grep -q "default"; then
-            pass "images lists 'default'"
-        else
-            fail "images lists 'default'" "output: $HARNESS_OUT"
-        fi
-
-        if echo "$HARNESS_OUT" | grep -q "$img_name"; then
-            pass "images lists '$img_name'"
-        else
-            fail "images lists '$img_name'" "output: $HARNESS_OUT"
-        fi
-    else
-        fail "images exits 0" "exit code: $?"
-    fi
-
-    # Create an instance from the named image
-    local inst_name="${INSTANCE}-img"
-    local img_ws="$tmpdir/${inst_name}-ws"
-    mkdir -p "$img_ws"
-    if coop up "$img_ws" --name "$inst_name" --no-agents --image "$img_name"; then
-        STARTED_INSTANCES+=("$inst_name")
-        pass "up --image $img_name exits 0"
-    else
-        fail "up --image $img_name exits 0" "exit code: $?"
-        coop images --delete "$img_name" 2>/dev/null || true
-        return
-    fi
-
-    # Status should show the image name
-    if coop status; then
-        if echo "$HARNESS_OUT" | grep -q "$img_name"; then
-            pass "status shows image name"
-        else
-            fail "status shows image name" "output: $HARNESS_OUT"
-        fi
-    else
-        fail "status exits 0" "exit code: $?"
-    fi
-
-    # Guest should be functional
-    GUEST_INSTANCE="$inst_name"
-    local hostname
-    hostname=$(guest_exec hostname) || hostname=""
-    unset GUEST_INSTANCE
-
-    if [[ -n "$hostname" ]]; then
-        pass "instance from named image reachable via SSH"
-    else
-        fail "instance from named image reachable via SSH" "no response"
-    fi
-
-    # Clean up instance
-    coop destroy "$inst_name" 2>/dev/null || true
-    untrack_instance "$inst_name"
-
-    # Delete the named image
-    if coop images --delete "$img_name"; then
-        pass "images --delete $img_name exits 0"
-    else
-        fail "images --delete $img_name exits 0" "exit code: $?"
-    fi
-
-    # Verify it's gone
-    if coop images; then
-        if echo "$HARNESS_OUT" | grep -q "$img_name"; then
-            fail "image removed after delete" "still listed"
-        else
-            pass "image removed after delete"
-        fi
-    fi
-}
-
 # ── Custom profiles test (--full only) ───────────────────────
 
 test_custom_profiles() {
@@ -6061,13 +6635,19 @@ CFGEOF
     # Build an image with the custom profile
     local custom_img="custom-test-$$"
     if "$BINARY" --config "$cfg_file" setup -y --image "$custom_img" --profile test-custom 2>"$tmpdir/stderr"; then
-        pass "setup with custom profile exits 0"
+        pass "setup --image with custom profile exits 0"
     else
         local err
         err=$(cat "$tmpdir/stderr")
         fail "setup with custom profile exits 0" "exit code: $? stderr: $err"
         rm -rf "$cfg_dir"
         return
+    fi
+
+    if coop images && [[ "$HARNESS_OUT" == *default* && "$HARNESS_OUT" == *"$custom_img"* ]]; then
+        pass "images lists default and custom named image"
+    else
+        fail "images lists default and custom named image" "output: $HARNESS_OUT"
     fi
 
     # Create instance from custom image
@@ -6081,6 +6661,12 @@ CFGEOF
         fail "up with custom profile image exits 0" "exit code: $?"
         rm -rf "$cfg_dir"
         return
+    fi
+
+    if coop status && [[ "$HARNESS_OUT" == *"$custom_img"* ]]; then
+        pass "status shows custom named image"
+    else
+        fail "status shows custom named image" "output: $HARNESS_OUT"
     fi
 
     # Verify custom profile effects in guest
@@ -6126,7 +6712,16 @@ CFGEOF
     # Clean up
     coop destroy "$inst_name" 2>/dev/null || true
     untrack_instance "$inst_name"
-    coop images --delete "$custom_img" 2>/dev/null || true
+    if coop images --delete "$custom_img"; then
+        pass "images --delete custom named image exits 0"
+    else
+        fail "images --delete custom named image exits 0" "exit code: $?"
+    fi
+    if coop images && [[ "$HARNESS_OUT" != *"$custom_img"* ]]; then
+        pass "custom named image is absent after deletion"
+    else
+        fail "custom named image is absent after deletion" "output: $HARNESS_OUT"
+    fi
     rm -rf "$cfg_dir"
 }
 
@@ -6347,6 +6942,10 @@ test_host_mount() {
         skip "bidirectional mount" "Firecracker uses one-time rsync sync"
         skip "live mount sync" "Firecracker uses one-time rsync sync"
     fi
+
+    # The editor uses the VM's existing filesystem access, including live
+    # Lima shares. Exercise the same lifecycle checks on a mounted workspace.
+    test_web_editor "$mount_instance"
 
     # `restore --reprovision` against a MOUNT-source instance. The main
     # reprovision phase only covers WorkspaceSource::Workspace (the copy
@@ -6810,7 +7409,7 @@ CFGEOF
     # Verify `coop claude --help` invokes the binary at CLAUDE_BIN path.
     # The stub claude will log the args, so we can verify it was called.
     guest_exec truncate -s 0 /tmp/claude-calls.log || true
-    # coop claude uses run_interactive which needs a PTY — use exec instead
+    # coop claude uses run_agent_interactive which needs a PTY — use exec instead
     # to verify the binary path is correct by invoking it directly.
     env -u GITHUB_TOKEN -u ANTHROPIC_API_KEY RUST_LOG=off \
         "$BINARY" --config "$cfg_file" exec "$mp_instance" -- \
@@ -7431,8 +8030,9 @@ CFGEOF
 # asserts the non-exposure property end-to-end on both backends. There is no
 # mock upstream: the proxy pins TLS to the real hosts (a security property), so
 # a local mock cannot present a trusted cert. Instead the checks are hermetic
-# and need no upstream — the injection-into-the-header logic is covered by the
-# `coop-proxy` unit tests + `gate.rs`. Here we assert what only a live VM can:
+# and need no upstream — the injection-into-the-header logic and capability
+# gate are covered by the `coop-proxy` unit tests. Here we assert what only a
+# live VM can:
 #   - the guest is wired at the proxy (Codex `config.toml`, Claude
 #     `settings.json`) and holds only the capability token;
 #   - the raw keys are suppressed even when set on the host (crown jewel), and
@@ -7494,6 +8094,9 @@ test_proxy() {
     cat >"$cfg_file" <<CFGEOF
 [claude]
 github = "off"
+
+[vm]
+firecracker_control = "vsock"
 
 [proxy.anthropic]
 credential = "$anthropic_secret"
@@ -7724,6 +8327,113 @@ STATEEOF
         fi
     else
         fail "locate openai proxy port" "no 127.0.0.1:<port> in codex config"
+    fi
+
+    if [[ "$(uname -s)" == Linux ]]; then
+        if px network "$inst_name" isolated --restart; then
+            pass "proxy-backed VM transitions to structural isolated mode"
+        else
+            fail "proxy-backed VM transitions to structural isolated mode" \
+                "stderr: $HARNESS_ERR"
+        fi
+
+        guest_env=$(px_exec env || true)
+        codex_cfg=$(px_exec cat ./.codex/config.toml || true)
+        settings=$(px_exec cat ./.claude/settings.json || true)
+        oai_port=$(echo "$codex_cfg" | grep -oE '127\.0\.0\.1:[0-9]+' | head -1 | cut -d: -f2 || true)
+        cap_token=$(echo "$guest_env" | grep '^COOP_LOCAL_API_KEY=' | cut -d= -f2- || true)
+        local anthropic_port anthropic_token
+        anthropic_port=$(python3 -c 'import json,sys,urllib.parse; print(urllib.parse.urlparse(json.load(sys.stdin)["env"]["ANTHROPIC_BASE_URL"]).port)' <<<"$settings")
+        anthropic_token=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["env"]["ANTHROPIC_AUTH_TOKEN"])' <<<"$settings")
+        if ! echo "$guest_env" | grep -Eq \
+            '^(OPENAI_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_AUTH_TOKEN)=' \
+            && px_exec sh -c \
+                '! ip route show default | grep -q . && ! getent hosts example.com >/dev/null 2>&1'; then
+            pass "isolated proxy boot has no raw provider credential or general route"
+        else
+            fail "isolated proxy boot has no raw provider credential or general route" \
+                "guest env or route violated isolation"
+        fi
+
+        local guest_proxy_status guest_proxy_body
+        guest_proxy_status=$(px_exec curl -sS --max-time 15 -X POST \
+            "http://127.0.0.1:$oai_port/v1/responses" \
+            -H "Authorization: Bearer $cap_token" -H "Content-Type: application/json" \
+            --data '{"model":"gpt-4.1","input":"isolated-ping"}' \
+            --output /tmp/isolated-proxy-body --write-out '%{http_code}' || true)
+        guest_proxy_body=$(px_exec cat /tmp/isolated-proxy-body 2>/dev/null || true)
+        if [[ "$guest_proxy_status" == "401" ]] \
+            && echo "$guest_proxy_body" | grep -Fqi 'invalid_api_key' \
+            && ! echo "$guest_proxy_body" | grep -Fqi \
+                'missing or invalid coop-proxy capability token' \
+            && ! echo "$guest_proxy_body" | grep -Fqi \
+                'operation is not allowed by coop-proxy'; then
+            pass "isolated guest reaches OpenAI only through the managed reverse proxy"
+        else
+            fail "isolated guest reaches OpenAI only through the managed reverse proxy" \
+                "status=$guest_proxy_status body=$guest_proxy_body"
+        fi
+
+        local anthropic_status anthropic_body
+        anthropic_status=$(px_exec curl -sS --max-time 15 -X POST \
+            "http://127.0.0.1:$anthropic_port/v1/messages" \
+            -H "x-api-key: $anthropic_token" -H "anthropic-version: 2023-06-01" \
+            -H "Content-Type: application/json" \
+            --data '{"model":"claude-sonnet-4-5","max_tokens":1,"messages":[{"role":"user","content":"isolated-ping"}]}' \
+            --output /tmp/isolated-anthropic-body --write-out '%{http_code}' || true)
+        anthropic_body=$(px_exec cat /tmp/isolated-anthropic-body 2>/dev/null || true)
+        if [[ "$anthropic_status" == "401" ]] \
+            && echo "$anthropic_body" | grep -Fqi 'authentication_error' \
+            && ! echo "$anthropic_body" | grep -Fqi \
+                'missing or invalid coop-proxy capability token' \
+            && ! echo "$anthropic_body" | grep -Fqi \
+                'operation is not allowed by coop-proxy'; then
+            pass "isolated guest reaches Anthropic only through the managed reverse proxy"
+        else
+            fail "isolated guest reaches Anthropic only through the managed reverse proxy" \
+                "status=$anthropic_status body=$anthropic_body"
+        fi
+
+        if px grok "$inst_name" -- --version; then
+            fail "isolated Grok launch fails locally" "launch unexpectedly succeeded"
+        elif [[ "$HARNESS_ERR" == *"Grok Build is unsupported in isolated network mode"* ]]; then
+            pass "isolated Grok launch fails locally"
+        else
+            fail "isolated Grok launch fails locally" "stderr: $HARNESS_ERR"
+        fi
+        # omp and pi have no managed proxy path either.
+        local unproxied_agent
+        for unproxied_agent in omp pi; do
+            if px "$unproxied_agent" "$inst_name" -- --version; then
+                fail "isolated $unproxied_agent launch fails locally" \
+                    "launch unexpectedly succeeded"
+            elif [[ "$HARNESS_ERR" == *"$unproxied_agent is unsupported in isolated network mode"* ]]; then
+                pass "isolated $unproxied_agent launch fails locally"
+            else
+                fail "isolated $unproxied_agent launch fails locally" "stderr: $HARNESS_ERR"
+            fi
+        done
+
+        local openai_token_file="$HOME/.coop/instances/$inst_name/proxy-openai.token"
+        if mv "$openai_token_file" "$openai_token_file.missing" \
+            && ! px codex "$inst_name" -- --version \
+            && [[ "$HARNESS_ERR" == *"capability token is missing or empty"* ]]; then
+            pass "isolated Codex launch fails locally when its capability token is missing"
+        else
+            fail "isolated Codex launch fails locally when its capability token is missing" \
+                "stderr: $HARNESS_ERR"
+        fi
+        mv "$openai_token_file.missing" "$openai_token_file" 2>/dev/null || true
+
+        local openai_tunnel_pid="$HOME/.coop/instances/$inst_name/proxy-openai-fwd.pid"
+        if kill "$(cat "$openai_tunnel_pid")" && sleep 1 \
+            && ! px codex "$inst_name" -- --version \
+            && [[ "$HARNESS_ERR" == *"proxy is unavailable in isolated network mode"* ]]; then
+            pass "isolated Codex launch fails locally after its tunnel terminates"
+        else
+            fail "isolated Codex launch fails locally after its tunnel terminates" \
+                "stderr: $HARNESS_ERR"
+        fi
     fi
 
     # ── The jail confines the host-side proxy (issue #411, slice 3) ──
@@ -8463,16 +9173,19 @@ test_provision_failure() {
     # Inject a failure into the provision script via env var.
     # The coop checks COOP_TEST_INJECT_PROVISION_FAILURE and
     # appends 'exit 1' to the provision script before cleanup.
-    # setup --rebuild should fail with a clear error message.
+    # Use a separate image so the already-built default stays available.
+    local failed_image="provision-failure-$$"
     local rc=0
     local err
-    COOP_TEST_INJECT_PROVISION_FAILURE=1 "$BINARY" setup -y --rebuild >/dev/null 2>"$tmpdir/pf-stderr" || rc=$?
+    COOP_TEST_INJECT_PROVISION_FAILURE=1 "$BINARY" --config "$SUITE_CONFIG" setup -y \
+        --image "$failed_image" >/dev/null 2>"$tmpdir/pf-stderr" || rc=$?
     err=$(cat "$tmpdir/pf-stderr")
 
     if [[ $rc -ne 0 ]]; then
         pass "setup fails when provision script fails (exit $rc)"
     else
         fail "setup fails when provision script fails" "expected non-zero exit, got 0"
+        coop images --delete "$failed_image" >/dev/null 2>&1 || true
         return
     fi
 
@@ -8485,15 +9198,31 @@ test_provision_failure() {
         fail "error message mentions failure" "stderr: $err"
     fi
 
-    # Rebuild the golden image cleanly so subsequent tests work
-    echo "  Rebuilding clean golden image..."
-    if coop setup -y --rebuild; then
-        pass "clean rebuild succeeds after failure"
+    # The failure must not damage the default template. Its normal setup path
+    # should reuse the completed image, and a new VM must still boot from it.
+    if coop setup -y && [[ "$HARNESS_ERR" == *"Template rootfs: up to date"* ]]; then
+        pass "default image remains complete after another image fails"
     else
-        fail "clean rebuild succeeds after failure" "exit code: $?"
-        echo "FATAL: cannot continue without golden image"
-        exit 1
+        fail "default image remains complete after another image fails" \
+            "setup did not reuse the existing image: $HARNESS_ERR"
     fi
+
+    local inst_name="${INSTANCE}-after-provision-failure"
+    local workspace="$tmpdir/$inst_name-ws"
+    mkdir -p "$workspace"
+    if coop up "$workspace" --name "$inst_name" --no-agents; then
+        STARTED_INSTANCES+=("$inst_name")
+        if coop exec "$inst_name" -- true; then
+            pass "default image boots after another image fails"
+        else
+            fail "default image boots after another image fails" "stderr: $HARNESS_ERR"
+        fi
+        coop destroy "$inst_name" >/dev/null 2>&1 || true
+        untrack_instance "$inst_name"
+    else
+        fail "default image boots after another image fails" "stderr: $HARNESS_ERR"
+    fi
+    coop images --delete "$failed_image" >/dev/null 2>&1 || true
 }
 
 # ── Removed devcontainer CLI (pre-VM) ─────────────────────────
@@ -8736,7 +9465,26 @@ test_guest_user_alt() {
     fi
 }
 
+# Emit per-test elapsed time for both local runs and CI shard logs.
+run_timed_test() {
+    local started=$SECONDS
+    "$@"
+    printf 'TIMING test:%s %ds\n' "$1" "$((SECONDS - started))"
+}
+
 # ── Main ──────────────────────────────────────────────────────
+
+test_web_editor() {
+    echo ""
+    echo "=== Phase: web editor ==="
+    local probe name="${1:-$INSTANCE}"
+    probe="$(dirname "$0")/integration-web-editor.py"
+    if python3 "$probe" --binary "$BINARY" --name "$name" --config "$SUITE_CONFIG"; then
+        pass "browser editor installation, authentication, restart and cleanup"
+    else
+        fail "browser editor installation, authentication, restart and cleanup"
+    fi
+}
 
 main() {
     echo "coop integration tests"
@@ -8744,6 +9492,7 @@ main() {
     echo "Binary:   $BINARY"
     echo "Instance: $INSTANCE"
     echo "Profiles: ${PROFILES:-<none>}"
+    echo "Shard:    $SHARD"
     echo "Full:     $( [[ "$FULL" == "1" ]] && echo "yes" || echo "no (use --full for workspace/multi-instance tests)" )"
     echo ""
 
@@ -8786,138 +9535,165 @@ EOF
     verify_binary
 
     # Pre-VM tests
-    test_validate
-    test_invalid_names
-    test_mem_floor
-    test_profiles_cli
-    test_completions
-    test_removed_devcontainer_cli
-    test_guest_user_validation
-    test_pull_cli_validation
+    run_timed_test test_validate
+    run_timed_test test_invalid_names
+    run_timed_test test_mem_floor
+    run_timed_test test_profiles_cli
+    run_timed_test test_completions
+    run_timed_test test_removed_devcontainer_cli
+    run_timed_test test_guest_user_validation
+    run_timed_test test_pull_cli_validation
 
     # Setup + primary instance
-    test_setup
-    test_up_creates_primary_instance
-    test_private_storage
-    test_start_rejects_missing_instance
-    test_duplicate_name
-    test_status_running
-    test_list_running
-    test_running_vm_completions
-    test_auto_resolve_running
-    test_shell_connectivity
-    test_firecracker_vsock_transport
-    test_ssh_alias
-    test_ssh_config
-    test_editor
-    test_exec
-    test_readonly_mount
-    test_claude_bin_path
-    test_grok_bin_path
-    test_grok_settings_merge
-    test_omp_bin_path
-    test_omp_config_merge
-    test_pi_bin_path
-    test_pi_config_merge
-    test_claude_settings_merge
-    test_claude_onboarding_seed
-    test_codex_bin_path
-    test_codex_account_auth_support
-    test_codex_chatgpt_mode
-    test_codex_sandbox_bypass
-    test_agent_update
-    test_github_token_forwarding
-    test_term_handling
-    test_guest_environment
-    test_sudo
-    test_network
-    test_docker
-    test_logs
-    test_profiles
-    test_guest_fingerprint
-    test_vsock_control_without_guest_network
-    test_legacy_firecracker_control_compatibility
+    run_timed_test test_setup
+    # Keep the stateful primary-instance sequence together. Extended phases
+    # below create their own instances and only need the shared golden image.
+    if [[ "$SHARD" == all || "$SHARD" == lifecycle ]]; then
+        run_timed_test test_up_creates_primary_instance
+        run_timed_test test_private_storage
+        run_timed_test test_start_rejects_missing_instance
+        run_timed_test test_duplicate_name
+        run_timed_test test_status_running
+        run_timed_test test_list_running
+        run_timed_test test_running_vm_completions
+        run_timed_test test_auto_resolve_running
+        run_timed_test test_shell_connectivity
+        run_timed_test test_firecracker_vsock_transport
+        run_timed_test test_ssh_alias
+        run_timed_test test_ssh_config
+        run_timed_test test_editor
+        run_timed_test test_web_editor
+        run_timed_test test_exec
+        run_timed_test test_readonly_mount
+        run_timed_test test_claude_bin_path
+        run_timed_test test_grok_bin_path
+        run_timed_test test_grok_settings_merge
+        run_timed_test test_omp_bin_path
+        run_timed_test test_omp_config_merge
+        run_timed_test test_pi_bin_path
+        run_timed_test test_pi_config_merge
+        run_timed_test test_claude_settings_merge
+        run_timed_test test_claude_onboarding_seed
+        run_timed_test test_codex_bin_path
+        run_timed_test test_codex_account_auth_support
+        run_timed_test test_codex_chatgpt_mode
+        run_timed_test test_codex_sandbox_bypass
+        run_timed_test test_program_status
+        run_timed_test test_agent_update
+        run_timed_test test_github_token_forwarding
+        run_timed_test test_term_handling
+        run_timed_test test_guest_environment
+        run_timed_test test_sudo
+        run_timed_test test_network
+        run_timed_test test_docker
+        run_timed_test test_logs
+        run_timed_test test_profiles
+        run_timed_test test_guest_fingerprint
+        run_timed_test test_vsock_control_without_guest_network
+        run_timed_test test_firecracker_isolated_network_mode
+        run_timed_test test_legacy_firecracker_control_compatibility
 
-    # Stop + restart + stopped-state verification
-    test_stop_preserves_recent_writes
-    test_stop
-    test_stop_idempotency
-    test_auto_resolve_stopped
-    test_status_stopped
-    test_agent_update_stopped
-    test_list_stopped
-    test_stopped_vm_completions
-    test_resize_status
-    test_resize_retry_firecracker
-    test_reconfigure
-    test_commit_restore
-    test_private_storage
-    test_restart_stopped
-    test_restart_rejects_ignored_flags
-    test_restore_reprovision
-    test_destroy
-    test_auto_resolve_no_instances
-    test_list_empty
+        # Stop + restart + stopped-state verification
+        run_timed_test test_stop_preserves_recent_writes
+        run_timed_test test_stop
+        run_timed_test test_stop_idempotency
+        run_timed_test test_auto_resolve_stopped
+        run_timed_test test_status_stopped
+        run_timed_test test_agent_update_stopped
+        run_timed_test test_list_stopped
+        run_timed_test test_stopped_vm_completions
+        run_timed_test test_resize_disk_size
+        run_timed_test test_resize_retry_firecracker
+        run_timed_test test_resize_disk_start
+        run_timed_test test_reconfigure
+        if [[ "$SHARD" == all ]]; then
+            run_timed_test test_commit_restore
+        fi
+        run_timed_test test_private_storage
+        run_timed_test test_restart_stopped
+        run_timed_test test_restart_rejects_ignored_flags
+        run_timed_test test_restore_reprovision
+        run_timed_test test_destroy
+        run_timed_test test_auto_resolve_no_instances
+        run_timed_test test_list_empty
 
-    # Idempotency: re-run commands that should be safe to repeat
-    test_idempotency
+        # Idempotency: re-run commands that should be safe to repeat
+        run_timed_test test_idempotency
+
+    fi
+
+    if [[ "$SHARD" == features ]]; then
+        # Commit/restore needs a stopped primary instance but none of the
+        # preceding lifecycle phases. Keep its image and VM state on this runner.
+        run_timed_test test_up_creates_primary_instance
+        if ! coop stop "$INSTANCE"; then
+            fail "stop primary instance before commit/restore" "$HARNESS_ERR"
+        fi
+        run_timed_test test_commit_restore
+        run_timed_test test_destroy
+    fi
 
     # Extended tests (each manages its own instance lifecycle)
-    if [[ "$FULL" == "1" ]]; then
-        test_quickstart
-        test_up_project_workflow
-        test_git_repo
-        test_host_mount
-        test_host_mount_custom_guest_path
-        test_port_forwards
-        test_workspace_sync
-        test_appledouble_sidecars
-        test_multi_instance
-        test_named_images
-        test_guest_user_alt
-        test_custom_profiles
-        test_builtin_profiles
-        test_builtin_profile_plugins
-        test_post_start
-        test_guest_files
-        test_creation_hooks
-        test_creation_hook_cancellation
-        test_creation_failed_descendants
-        test_creation_restart_serialization
+    if [[ "$FULL" == "1" && ( "$SHARD" == all || "$SHARD" == workspace ) ]]; then
+        run_timed_test test_quickstart
+        run_timed_test test_up_project_workflow
+        run_timed_test test_git_repo
+        run_timed_test test_host_mount
+        run_timed_test test_host_mount_custom_guest_path
+        run_timed_test test_port_forwards
+        run_timed_test test_workspace_sync
+        run_timed_test test_appledouble_sidecars
+        run_timed_test test_multi_instance
+        run_timed_test test_custom_profiles
+        run_timed_test test_builtin_profile_plugins
+        run_timed_test test_post_start
+        run_timed_test test_creation_hooks
+        run_timed_test test_creation_hook_cancellation
+        run_timed_test test_creation_failed_descendants
+        run_timed_test test_creation_restart_serialization
+
+    fi
+
+    if [[ "$FULL" == "1" && ( "$SHARD" == all || "$SHARD" == features ) ]]; then
+        run_timed_test test_builtin_profiles
+        run_timed_test test_guest_files
+        run_timed_test test_config_dir
+    fi
+
+    if [[ "$FULL" == "1" && ( "$SHARD" == all || "$SHARD" == config ) ]]; then
+        # This image/instance lifecycle is independent of the workspace phases.
+        run_timed_test test_guest_user_alt
 
         # Local marketplace directory copy
-        test_local_marketplace
+        run_timed_test test_local_marketplace
 
         # github = "pat" mode + per-repo token forwarding (uses a stub image)
-        test_github_pat_forwarding
-        test_no_github
-
-        # Config sources: Claude bundles, native discovery, preference refresh/recovery
-        test_config_dir
+        run_timed_test test_github_pat_forwarding
+        run_timed_test test_no_github
 
         # [guest_env] config block + literal-over-forwarded precedence
-        test_guest_env_config
+        run_timed_test test_guest_env_config
 
         # coop model local/remote: local-model wiring lands and reverts
-        test_local_model
+        run_timed_test test_local_model
 
         # credential-injecting proxy (#411): guest wiring, key suppression,
         # capability gate, teardown — Anthropic + OpenAI/Codex
-        test_proxy
+        run_timed_test test_proxy
 
         # Interrupted setup: SIGKILL mid-build, verify clean recovery
-        test_interrupted_setup
+        run_timed_test test_interrupted_setup
 
-        # Provision failure rebuilds the golden image, so run before
-        # destroy --all which removes it entirely.
-        test_provision_failure
+        # Provision failure uses a separate image and checks the default.
+        # Run before destroy --all, which removes all images.
+        run_timed_test test_provision_failure
 
         # destroy --all wipes every coop-managed instance on the host,
         # not just ones this run created. Gate behind an opt-in env var
         # so dev machines aren't silently cleared. Run last because it
         # also removes the golden image.
         if [[ "${COOP_TEST_DESTRUCTIVE:-0}" == "1" ]]; then
-            test_destroy_all
+            run_timed_test test_destroy_all
             echo ""
             echo "NOTE: destroy --all removed the golden image."
             echo "      Run 'coop setup -y' before next use."

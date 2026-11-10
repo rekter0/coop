@@ -129,7 +129,7 @@ pub fn create_and_start(
             "Lima instance '{name}' already exists (status: {state}) — \
              cleaning up before re-creating"
         );
-        let deletion = private_limactl()
+        let deletion = private_limactl()?
             .args(["delete", "--force", &name])
             .status()
             .context("Failed to delete stale Lima instance")?;
@@ -141,7 +141,7 @@ pub fn create_and_start(
     tracing::info!("Creating Lima instance '{name}'");
 
     let mem_gib = cfg.vm.mem_size_mib.get().as_gib_f64();
-    let mut child = headless_limactl_start()
+    let mut child = headless_limactl_start()?
         .arg(&effective_template)
         .arg(format!("--name={name}"))
         .arg(format!("--cpus={}", cfg.vm.vcpu_count))
@@ -236,7 +236,7 @@ pub fn start_existing(cfg: &CoopConfig, inst: &Instance) -> Result<()> {
 
     tracing::info!("Restarting stopped Lima instance '{name}'");
 
-    let mut child = headless_limactl_start()
+    let mut child = headless_limactl_start()?
         .arg(&name)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -283,7 +283,7 @@ pub fn stop_running(inst: &Instance) -> Result<()> {
 
     tracing::info!("Stopping Lima instance '{name}'");
 
-    let status = private_limactl()
+    let status = private_limactl()?
         .args(["stop", &name])
         .status()
         .context("Failed to run limactl stop")?;
@@ -310,7 +310,8 @@ pub fn destroy(inst: &Instance) -> Result<()> {
 
     // Stop first if running
     if state == Some(LimaState::Running)
-        && let Err(e) = private_limactl().args(["stop", &name]).status()
+        && let Err(e) =
+            private_limactl().and_then(|mut command| command.args(["stop", &name]).status())
     {
         tracing::debug!("Failed to stop Lima instance '{name}' before delete (non-fatal): {e}");
     }
@@ -319,7 +320,7 @@ pub fn destroy(inst: &Instance) -> Result<()> {
         bail!("Lima instance '{name}' has unknown state '{status}' — refusing delete");
     }
 
-    let status = private_limactl()
+    let status = private_limactl()?
         .args(["delete", "--force", &name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -399,11 +400,11 @@ pub fn resize_disk(_cfg: &CoopConfig, inst: &Instance, new_size: crate::config::
 /// `lima.yaml`, then validating the new spec with a start.
 ///
 /// Lima re-reads `lima.yaml` on `limactl start`, so the edit is what
-/// applies the change. The edit is written atomically and the prior file
-/// restored if the start fails (limactl rejects a malformed or over-large
-/// spec). With `start_after` the instance is left running; otherwise it is
-/// stopped again after the validating boot so `coop resize` leaves it in
-/// the state it found it.
+/// applies the change. The edit is written atomically. A failed start restores
+/// the old spec only if the VM is confirmed
+/// stopped; a running or uncertain VM retains the new spec. With `start_after`
+/// the instance is left running; otherwise it is stopped again after the
+/// validating boot so `coop resize` leaves it in the state it found it.
 pub fn set_machine_resources(
     cfg: &CoopConfig,
     inst: &Instance,
@@ -430,21 +431,71 @@ pub fn set_machine_resources(
     yaml_dir.write_atomic_private(yaml_name(), edited.as_bytes(), 0o644)?;
 
     // Lima applies cpus/memory only at start, so boot to validate + apply.
-    if let Err(e) = start_existing(cfg, inst) {
-        if let Err(restore) = yaml_dir.write_atomic_private(yaml_name(), original.as_bytes(), 0o644)
-        {
-            tracing::error!(
-                "Failed to restore {} after a failed reconfigure: {restore}",
-                yaml_path.display()
-            );
-        }
-        return Err(e.context("Failed to apply new machine resources — reverted lima.yaml"));
+    if let Err(start_error) = start_existing(cfg, inst) {
+        return Err(recover_lima_machine_start(
+            inst.name.as_str(),
+            &yaml_path,
+            start_error,
+            probe_state(inst),
+            || yaml_dir.write_atomic_private(yaml_name(), original.as_bytes(), 0o644),
+        ));
     }
 
-    if !start_after {
-        stop_running(inst)?;
+    if !start_after && let Err(stop_error) = stop_running(inst) {
+        let state = match probe_state(inst) {
+            Ok(Some(state)) => state.to_string(),
+            Ok(None) => "absent".to_string(),
+            Err(probe) => format!("unknown ({probe:#})"),
+        };
+        return Err(stop_error.context(format!(
+            "Resized machine resources remain configured, but the validation-boot stop \
+             command failed; instance '{}' is {state}. Inspect it before retrying",
+            inst.name,
+        )));
     }
     Ok(())
+}
+
+/// A failed `limactl start` may leave a running VM. Do not replace the YAML
+/// under that VM with a spec it did not boot with.
+fn recover_lima_machine_start(
+    name: &str,
+    yaml_path: &Path,
+    start_error: anyhow::Error,
+    state: Result<Option<LimaState>>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> anyhow::Error {
+    match state {
+        Ok(Some(LimaState::Stopped)) => match rollback() {
+            Ok(()) => start_error.context(format!(
+                "Instance '{name}' is stopped; restored its previous machine resources \
+                 after the failed start",
+            )),
+            Err(restore) => start_error.context(format!(
+                "Instance '{name}' is stopped, but restoring {} failed: {restore:#}. \
+                 Inspect its machine config before retrying",
+                yaml_path.display(),
+            )),
+        },
+        Ok(Some(LimaState::Running)) => start_error.context(format!(
+            "Instance '{name}' is running despite the start error. Its resized machine \
+             resources remain configured; inspect it with `coop status {name}` and stop it \
+             before retrying the resize",
+        )),
+        Ok(Some(state)) => start_error.context(format!(
+            "Instance '{name}' is {state} after the failed start. Its resized machine \
+             resources remain configured; inspect the instance before retrying",
+        )),
+        Ok(None) => start_error.context(format!(
+            "Lima instance '{name}' is absent after the failed start. Its resized machine \
+             resources remain configured; inspect the instance before retrying",
+        )),
+        Err(probe) => start_error.context(format!(
+            "Could not determine whether instance '{name}' is running after the failed \
+             start: {probe:#}. Its resized machine resources remain configured; inspect \
+             the instance before retrying",
+        )),
+    }
 }
 
 /// Replace the value of a top-level scalar `key` in a YAML document,
@@ -654,6 +705,90 @@ pub fn is_running(inst: &Instance) -> bool {
     matches!(lima_state(&inst.name), Ok(Some(LimaState::Running)))
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn list_running(instances: &[Instance]) -> Vec<bool> {
+    let mut inventory = None;
+    instances
+        .iter()
+        .map(|inst| {
+            let name = lima_name(inst);
+            if lima_home()
+                .and_then(|home| seal_instance_storage(&home.join(&name)))
+                .is_err()
+            {
+                return false;
+            }
+            let states = inventory.get_or_insert_with(|| {
+                let mut states = std::collections::HashMap::new();
+                let Ok(output) = limactl_list_output() else {
+                    return states;
+                };
+                for line in output.lines().filter(|line| !line.trim().is_empty()) {
+                    // A per-instance probe stops at its first match or parse error.
+                    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
+                        break;
+                    };
+                    if let Some(name) = entry["name"].as_str() {
+                        states
+                            .entry(name.to_owned())
+                            .or_insert(entry["status"].as_str() == Some("Running"));
+                    }
+                }
+                states
+            });
+            states.get(&name).copied().unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Probe every registered instance from one Lima inventory. Selection must
+/// fail if any state is uncertain, even when another instance is running.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn probe_running_states(instances: &[Instance]) -> Result<Vec<bool>> {
+    if instances.is_empty() {
+        return Ok(Vec::new());
+    }
+    let home = lima_home()?;
+    for inst in instances {
+        seal_instance_storage(&home.join(lima_name(inst)))?;
+    }
+
+    let names: std::collections::HashSet<_> = instances.iter().map(lima_name).collect();
+    let output = limactl_list_output()?;
+    let mut states = std::collections::HashMap::new();
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let entry: serde_json::Value =
+            serde_json::from_str(line).context("Failed to parse limactl JSON output")?;
+        if let Some(name) = entry["name"].as_str().filter(|name| names.contains(*name)) {
+            let status = entry["status"]
+                .as_str()
+                .context("Lima status is missing or invalid")?;
+            states
+                .entry(name.to_owned())
+                .or_insert_with(|| LimaState::from_status_str(status));
+        }
+    }
+
+    instances
+        .iter()
+        .map(|inst| {
+            let name = lima_name(inst);
+            match states.get(&name) {
+                Some(LimaState::Running) => Ok(true),
+                Some(LimaState::Stopped) => Ok(false),
+                Some(state) => anyhow::bail!(
+                    "Lima instance '{}' is {state}; running state is unknown",
+                    inst.name
+                ),
+                None => anyhow::bail!(
+                    "Lima instance '{}' is absent; running state is unknown",
+                    inst.name
+                ),
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn probe_state(inst: &Instance) -> Result<Option<LimaState>> {
     lima_state(&inst.name)
 }
@@ -837,7 +972,10 @@ pub fn ssh_target(cfg: &CoopConfig, inst: &Instance) -> Result<SshTarget> {
 fn check_requirements() -> Result<()> {
     eprintln!("\n=> Checking Lima requirements");
 
-    let output = private_limactl().arg("--version").output();
+    let output = private_limactl()
+        .context("Could not resolve limactl; install Lima with `brew install lima`")?
+        .arg("--version")
+        .output();
 
     match output {
         Ok(o) if o.status.success() => {
@@ -870,6 +1008,7 @@ fn ensure_ssh_key(cfg: &CoopConfig) -> Result<()> {
         .args(["-t", "ed25519", "-f"])
         .arg(&key_path)
         .args(["-N", "", "-q"])
+        .stdin(Stdio::null())
         .status()
         .context("Failed to generate SSH key")?;
 
@@ -955,8 +1094,7 @@ fn build_golden_image(
 
     // Clean up any leftover builder instance from a previous failed build
     if let Err(e) = private_limactl()
-        .args(["delete", "--force", BUILDER_NAME])
-        .output()
+        .and_then(|mut command| command.args(["delete", "--force", BUILDER_NAME]).output())
     {
         tracing::debug!("Failed to clean up leftover builder (non-fatal): {e}");
     }
@@ -1083,8 +1221,7 @@ fn report_builder_inputs(profiles: &[ProfileDef]) {
 fn cleanup_builder(data_dir: &PrivateDir, template_name: &OsStr) {
     eprintln!("  Cleaning up builder VM...");
     if let Err(error) = private_limactl()
-        .args(["delete", "--force", BUILDER_NAME])
-        .status()
+        .and_then(|mut command| command.args(["delete", "--force", BUILDER_NAME]).status())
     {
         tracing::warn!("Failed to delete builder VM (non-fatal): {error}");
     }
@@ -1122,7 +1259,7 @@ fn run_builder_vm(
     builder_timeout: Option<Duration>,
 ) -> Result<BakedLists> {
     eprintln!("  Starting builder VM and installing packages...");
-    let mut command = headless_limactl_start();
+    let mut command = headless_limactl_start()?;
     if let Some(timeout) = builder_timeout {
         command
             .arg("--timeout")
@@ -1157,7 +1294,7 @@ fn run_builder_vm(
 
     // Clean cloud-init state so it re-runs on new instances
     eprintln!("  Preparing image for reuse...");
-    let ci_status = private_limactl()
+    let ci_status = private_limactl()?
         .args([
             "shell",
             BUILDER_NAME,
@@ -1179,7 +1316,7 @@ fn run_builder_vm(
 
     // Stop the builder VM
     eprintln!("  Stopping builder VM...");
-    let status = private_limactl()
+    let status = private_limactl()?
         .args(["stop", BUILDER_NAME])
         .status()
         .context("Failed to stop builder VM")?;
@@ -1318,19 +1455,20 @@ fn dump_builder_logs() {
     }
 
     // 2. Guest-side: try to grab cloud-init-output.log via SSH
-    if let Ok(output) = private_limactl()
-        .args([
-            "shell",
-            BUILDER_NAME,
-            "--",
-            "sudo",
-            "tail",
-            "-n",
-            "40",
-            "/var/log/cloud-init-output.log",
-        ])
-        .output()
-    {
+    if let Ok(output) = private_limactl().and_then(|mut command| {
+        command
+            .args([
+                "shell",
+                BUILDER_NAME,
+                "--",
+                "sudo",
+                "tail",
+                "-n",
+                "40",
+                "/var/log/cloud-init-output.log",
+            ])
+            .output()
+    }) {
         let log = String::from_utf8_lossy(&output.stdout);
         if !log.trim().is_empty() {
             eprintln!(
@@ -1365,7 +1503,7 @@ fn verify_cloud_init_status(builder_timeout: Option<Duration>) -> Result<()> {
         "--wait".to_string(),
     ]);
 
-    let output = private_limactl()
+    let output = private_limactl()?
         .args(args)
         .output()
         .context("Failed to check cloud-init status in builder VM")?;
@@ -1389,18 +1527,22 @@ fn verify_cloud_init_status(builder_timeout: Option<Duration>) -> Result<()> {
         // Grab diagnostics from both cloud-init logs
         let grab_log = |path: &str| -> String {
             private_limactl()
-                .args([
-                    "shell",
-                    BUILDER_NAME,
-                    "--",
-                    "sudo",
-                    "tail",
-                    "-n",
-                    "30",
-                    path,
-                ])
-                .output()
                 .ok()
+                .and_then(|mut command| {
+                    command
+                        .args([
+                            "shell",
+                            BUILDER_NAME,
+                            "--",
+                            "sudo",
+                            "tail",
+                            "-n",
+                            "30",
+                            path,
+                        ])
+                        .output()
+                        .ok()
+                })
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_default()
         };
@@ -1472,7 +1614,7 @@ fn verify_builder_binaries(guest_user: &GuestUser) -> Result<()> {
         guest_user,
         "provision script",
         |path| {
-            private_limactl()
+            Ok(private_limactl()?
                 .args([
                     "shell",
                     BUILDER_NAME,
@@ -1484,7 +1626,7 @@ fn verify_builder_binaries(guest_user: &GuestUser) -> Result<()> {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
-                .is_ok_and(|s| s.success())
+                .is_ok_and(|s| s.success()))
         },
         builder_log_tail,
     )
@@ -1494,18 +1636,22 @@ fn verify_builder_binaries(guest_user: &GuestUser) -> Result<()> {
 /// the missing-binaries error. Empty when the log is unavailable or blank.
 fn builder_log_tail() -> String {
     let log_tail = private_limactl()
-        .args([
-            "shell",
-            BUILDER_NAME,
-            "--",
-            "sudo",
-            "tail",
-            "-n",
-            "50",
-            "/var/log/cloud-init-output.log",
-        ])
-        .output()
         .ok()
+        .and_then(|mut command| {
+            command
+                .args([
+                    "shell",
+                    BUILDER_NAME,
+                    "--",
+                    "sudo",
+                    "tail",
+                    "-n",
+                    "50",
+                    "/var/log/cloud-init-output.log",
+                ])
+                .output()
+                .ok()
+        })
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
 
@@ -1692,7 +1838,7 @@ fn sync_readonly_mount(cfg: &CoopConfig, inst: &Instance) -> Result<()> {
         .map(readonly_mount_entry)
         .transpose()?;
     tracing::info!("Updating the read-only mount of Lima instance '{name}'");
-    let status = private_limactl()
+    let status = private_limactl()?
         .args(["edit", &name, "--tty=false", "--set"])
         .arg(readonly_mount_edit_expression(entry.as_deref()))
         .stdout(Stdio::null())
@@ -2144,9 +2290,52 @@ fn lima_name_for(name: &InstanceName) -> String {
 }
 
 /// Restrict files created by Lima, including disks and transient builder state.
-fn private_limactl() -> Command {
+#[cfg_attr(
+    test,
+    expect(clippy::unnecessary_wraps, reason = "production resolves a host tool")
+)]
+fn private_limactl() -> io::Result<Command> {
     use std::os::unix::process::CommandExt as _;
+    // Unit fixtures supply PATH shims; CLI tests exercise production lookup.
+    #[cfg(test)]
     let mut command = Command::new("limactl");
+    #[cfg(not(test))]
+    let mut command = if let Some(search_path) = option_env!("COOP_NIX_LIMA_PATH") {
+        packaged_limactl(search_path)
+    } else {
+        use crate::host_tool::{TrustedToolPolicy, resolve_host_tool};
+        const SEARCH_PATH: &str =
+            "/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        let candidates: Vec<_> = SEARCH_PATH
+            .split(':')
+            .map(|dir| PathBuf::from(dir).join("limactl"))
+            .collect();
+        // Package-manager symlinks can point into Cellar or libexec trees.
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let policy = TrustedToolPolicy::new_with_owners(
+            "/",
+            [
+                "/opt/homebrew",
+                "/usr/local",
+                "/opt/local",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ]
+            .map(PathBuf::from),
+            [0, uid],
+        );
+        // macOS reserves GID 80 for admin; Homebrew uses admin-writable directories.
+        #[cfg(target_os = "macos")]
+        let policy = policy.with_trusted_writable_gid(80);
+        let tool = resolve_host_tool("limactl", &candidates, &policy).map_err(io::Error::other)?;
+        let mut command = Command::new(tool.launch_path());
+        command.env("PATH", SEARCH_PATH);
+        command
+    };
+    command.stdin(Stdio::null());
     // SAFETY: umask is async-signal-safe and only affects the child process.
     unsafe {
         command.pre_exec(|| {
@@ -2154,6 +2343,23 @@ fn private_limactl() -> Command {
             Ok(())
         });
     }
+    Ok(command)
+}
+
+/// Nix embeds an immutable runtime closure at build time. Its first directory
+/// contains Lima; the remaining directories provide its packaged helpers.
+/// This never reads the caller's PATH or a runtime package override. Nix owns
+/// the store's integrity, including its build-user-writable store directory;
+/// the generic system-path ownership policy is not applied to that closure.
+fn packaged_limactl(search_path: &str) -> Command {
+    let bin = search_path
+        .split_once(':')
+        .map_or(search_path, |(bin, _)| bin);
+    let mut command = Command::new(Path::new(bin).join("limactl"));
+    command.env(
+        "PATH",
+        format!("{search_path}:/usr/bin:/bin:/usr/sbin:/sbin"),
+    );
     command
 }
 
@@ -2162,10 +2368,10 @@ fn private_limactl() -> Command {
 /// The explicit video override also repairs existing instances whose persisted
 /// `lima.yaml` enables a display, while the generated template keeps new
 /// instances headless from creation.
-fn headless_limactl_start() -> Command {
-    let mut command = private_limactl();
+fn headless_limactl_start() -> io::Result<Command> {
+    let mut command = private_limactl()?;
     command.args(["start", "--tty=false", "--set", ".video.display=\"none\""]);
-    command
+    Ok(command)
 }
 
 #[cfg(target_os = "macos")]
@@ -2277,7 +2483,7 @@ fn limactl_list_entry_optional(lima_name: &str) -> Result<Option<serde_json::Val
 }
 
 fn limactl_list_output() -> Result<String> {
-    let output = private_limactl()
+    let output = private_limactl()?
         .args(["list", "--json"])
         .output()
         .context("Failed to run limactl list")?;
@@ -2298,6 +2504,85 @@ mod tests {
     use super::*;
     use crate::backend::VmBackend as _;
     use std::fs;
+
+    #[test]
+    fn packaged_lima_executes_with_its_helper_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let bin = root.path().join("lima/bin");
+        let helpers = root.path().join("helpers/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&helpers).unwrap();
+        for (path, body) in [
+            (bin.join("limactl"), "#!/bin/sh\nexec lima-test-helper\n"),
+            (
+                helpers.join("lima-test-helper"),
+                "#!/bin/sh\nprintf 'packaged Lima executed\\n'\n",
+            ),
+        ] {
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let search_path = format!("{}:{}", bin.display(), helpers.display());
+        let output = packaged_limactl(&search_path).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"packaged Lima executed\n");
+        std::fs::remove_file(bin.join("limactl")).unwrap();
+        assert!(packaged_limactl(&search_path).output().is_err());
+    }
+
+    #[test]
+    fn failed_lima_reconfigure_rolls_back_only_when_stopped() {
+        let yaml = Path::new("lima.yaml");
+        let rolled_back = std::cell::Cell::new(false);
+        for (state, expected) in [
+            (Ok(Some(LimaState::Running)), "running"),
+            (Ok(Some(LimaState::Broken)), "Broken"),
+            (
+                Ok(Some(LimaState::Unknown("Restarting".to_owned()))),
+                "Restarting",
+            ),
+            (Ok(None), "absent"),
+            (Err(anyhow::anyhow!("probe failed")), "Could not determine"),
+        ] {
+            let error = recover_lima_machine_start(
+                "example",
+                yaml,
+                anyhow::anyhow!("start failed"),
+                state,
+                || {
+                    rolled_back.set(true);
+                    Ok(())
+                },
+            );
+            assert!(!rolled_back.get());
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+
+        let error = recover_lima_machine_start(
+            "example",
+            yaml,
+            anyhow::anyhow!("start failed"),
+            Ok(Some(LimaState::Stopped)),
+            || {
+                rolled_back.set(true);
+                Ok(())
+            },
+        );
+        assert!(rolled_back.get());
+        assert!(error.to_string().contains("restored"), "{error:#}");
+
+        let error = recover_lima_machine_start(
+            "example",
+            yaml,
+            anyhow::anyhow!("start failed"),
+            Ok(Some(LimaState::Stopped)),
+            || Err(anyhow::anyhow!("rollback failed")),
+        );
+        assert!(error.to_string().contains("rollback failed"), "{error:#}");
+        assert!(format!("{error:#}").contains("start failed"));
+    }
 
     #[test]
     fn plain_setup_refuses_interrupted_publication_with_matching_metadata() {
@@ -2368,7 +2653,7 @@ mod tests {
 
     #[test]
     fn lima_start_disables_interactive_and_graphical_ui() {
-        let command = headless_limactl_start();
+        let command = headless_limactl_start().unwrap();
         let args: Vec<_> = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -2380,6 +2665,150 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one isolated limactl fixture covers both batch probe contracts"
+    )]
+    fn list_running_reuses_inventory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(root) = std::env::var("COOP_TEST_LIST_INVENTORY") else {
+            let root = tempfile::tempdir().unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let shim = root.path().join("limactl");
+            fs::write(&shim, "#!/bin/sh\n[ \"$*\" = 'list --json' ] || exit 99\nprintf 'query\\n' >> \"$LIMA_HOME/count\"\n/bin/cat \"$LIMA_HOME/inventory\"\n[ ! -f \"$LIMA_HOME/fail\" ]\n").unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "lima::tests::list_running_reuses_inventory",
+                    "--nocapture",
+                ])
+                .env("COOP_TEST_LIST_INVENTORY", root.path())
+                .env("LIMA_HOME", root.path())
+                .env("PATH", root.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        };
+        let root = Path::new(&root);
+        let instances: Vec<_> = ["alpha", "beta", "missing"]
+            .into_iter()
+            .map(|name| Instance {
+                name: InstanceName::new(name).unwrap(),
+                index: crate::config::InstanceIndex::new(0).unwrap(),
+                dir: root.join(name),
+                image: ImageName::new("default").unwrap(),
+                firecracker_control: crate::config::FirecrackerControlMode::LegacyTcp,
+            })
+            .collect();
+        let cases = [
+            (
+                "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n{\"name\":\"coop-beta\",\"status\":\"Stopped\"}\n",
+                vec![true, false, false],
+            ),
+            (
+                "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\ninvalid\n{\"name\":\"coop-beta\",\"status\":\"Running\"}\n",
+                vec![true, false, false],
+            ),
+            (
+                "{\"name\":\"coop-alpha\",\"status\":\"Broken\"}\n{\"name\":\"coop-beta\",\"status\":\"Unknown\"}\n",
+                vec![false, false, false],
+            ),
+            (
+                "{\"name\":\"coop-alpha\"}\n{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n",
+                vec![false, false, false],
+            ),
+            ("", vec![false, false, false]),
+        ];
+        for (inventory, expected) in cases {
+            fs::write(root.join("inventory"), inventory).unwrap();
+            fs::write(root.join("count"), "").unwrap();
+            assert_eq!(list_running(&instances), expected);
+            assert_eq!(
+                fs::read_to_string(root.join("count"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+        fs::write(root.join("inventory"), "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n{\"name\":\"coop-beta\",\"status\":\"Stopped\"}\n").unwrap();
+        fs::write(root.join("count"), "").unwrap();
+        assert_eq!(
+            probe_running_states(&instances[..2]).unwrap(),
+            [true, false]
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(
+            probe_running_states(&instances)
+                .unwrap_err()
+                .to_string()
+                .contains("absent")
+        );
+        fs::write(root.join("inventory"), "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n{\"name\":\"coop-beta\",\"status\":\"Broken\"}\n").unwrap();
+        assert!(
+            probe_running_states(&instances[..2])
+                .unwrap_err()
+                .to_string()
+                .contains("Broken")
+        );
+        fs::write(root.join("inventory"), "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n{\"name\":\"coop-beta\",\"status\":\"Starting\"}\n").unwrap();
+        assert!(
+            probe_running_states(&instances[..2])
+                .unwrap_err()
+                .to_string()
+                .contains("Starting")
+        );
+        fs::write(
+            root.join("inventory"),
+            "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\ninvalid\n",
+        )
+        .unwrap();
+        assert!(
+            probe_running_states(&instances[..2])
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to parse limactl JSON output")
+        );
+        fs::write(
+            root.join("inventory"),
+            "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n",
+        )
+        .unwrap();
+        fs::write(root.join("fail"), "").unwrap();
+        fs::write(root.join("count"), "").unwrap();
+        assert_eq!(list_running(&instances), vec![false; 3]);
+        assert!(probe_running_states(&instances[..2]).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        fs::remove_file(root.join("fail")).unwrap();
+        assert_eq!(list_running(&instances), vec![true, false, false]);
+        fs::write(root.join("inventory"), "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n{\"name\":\"coop-beta\",\"status\":\"Running\"}\n").unwrap();
+        // A rejected storage path affects only that instance, even with a shared inventory.
+        std::os::unix::fs::symlink(root.join("outside"), root.join("coop-alpha")).unwrap();
+        assert_eq!(list_running(&instances), vec![false, true, false]);
+        assert!(probe_running_states(&instances[..2]).is_err());
+        fs::remove_file(root.join("coop-alpha")).unwrap();
+        fs::write(root.join("count"), "").unwrap();
+        assert!(list_running(&[]).is_empty());
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "");
+        fs::remove_file(root.join("limactl")).unwrap();
+        assert_eq!(list_running(&instances), vec![false; 3]);
+    }
+
+    #[test]
     fn private_lima_child_creates_private_files_and_directories() {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
@@ -2388,6 +2817,7 @@ mod tests {
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
         let path = root.path().join("disk");
         let status = private_limactl()
+            .unwrap()
             .env("PATH", root.path())
             .env("COOP_PRIVATE_LIMA_TEST", &path)
             .status()
