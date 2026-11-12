@@ -44,6 +44,12 @@
   or removes from an existing instance's `lima.yaml` before restarting it.
   Guest root cannot write to it or remount it writable. `--extra-mount`
   paths that overlap its guest path are rejected.
+- **`coop pull` keeps partial transfers** — when rsync cannot transfer some
+  guest entries (files the guest user cannot read, such as root-owned output
+  from Docker or `sudo`, or files that vanish mid-transfer), pull now installs
+  everything else, warns that the pull is incomplete, and exits 0. It used to
+  fail and discard the whole transfer. Other rsync failures, and a transfer
+  that brings nothing over, still fail.
 - **More command-line tools in every image** — `nano`, `ripgrep`, `tmux`,
   `vim`, `htop`, `tree`, `lsof`, `fd-find` (`fdfind`), `bat` (`batcat`),
   `xxd`, `dnsutils`, `whois`, `netcat-openbsd`, `socat`, `strace`, `ltrace`,

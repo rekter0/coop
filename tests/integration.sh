@@ -6181,6 +6181,69 @@ test_workspace_sync() {
     fi
     rm -rf "$pull_dir"
 
+    # Entries the guest user cannot read, such as root-owned output from Docker
+    # or sudo, make rsync skip them and report a partial transfer. Pull installs
+    # everything else and says that it is incomplete.
+    # shellcheck disable=SC2016 # Evaluated by the guest shell.
+    if coop_exec sudo sh -c 'umask 077 &&
+        mkdir -p /workspace/root-only-dir &&
+        echo guest-root > /workspace/root-only-dir/inside.txt &&
+        echo guest-root > /workspace/root-only-file.txt'; then
+        local partial_dir
+        partial_dir=$(mktemp -d)
+        if coop pull "$ws_instance" --dir "$partial_dir"; then
+            pass "pull with unreadable guest entries exits 0"
+            if [[ -f "$partial_dir/hello.txt" && -f "$partial_dir/subdir/nested.txt" ]]; then
+                pass "pull transfers the entries the guest user can read"
+            else
+                fail "pull transfers the entries the guest user can read" \
+                    "readable workspace files are missing from $partial_dir"
+            fi
+            if [[ ! -e "$partial_dir/root-only-file.txt" &&
+                  ! -e "$partial_dir/root-only-dir/inside.txt" ]]; then
+                pass "pull skips entries the guest user cannot read"
+            else
+                fail "pull skips entries the guest user cannot read" \
+                    "a root-only guest file reached the host"
+            fi
+            if echo "$HARNESS_ERR" | grep -q "Pull incomplete" &&
+                    echo "$HARNESS_ERR" | grep -q "exit code 23"; then
+                pass "pull reports that entries were skipped"
+            else
+                fail "pull reports that entries were skipped" "stderr: $HARNESS_ERR"
+            fi
+        else
+            fail "pull with unreadable guest entries exits 0" \
+                "exit code: $?; stderr: $HARNESS_ERR"
+        fi
+        rm -rf "$partial_dir"
+    else
+        fail "seed root-only guest entries" "stderr: $(guest_stderr)"
+    fi
+    coop_exec sudo rm -rf /workspace/root-only-dir /workspace/root-only-file.txt ||
+        fail "remove root-only guest entries" "stderr: $(guest_stderr)"
+
+    # rsync reports a missing guest workspace with the same exit code as a
+    # skipped file. Nothing is transferred then, so the pull must still fail.
+    if coop_exec sudo mv /workspace /workspace.moved; then
+        local missing_dir
+        missing_dir=$(mktemp -d)
+        if coop pull "$ws_instance" --dir "$missing_dir"; then
+            fail "pull fails when the guest workspace cannot be read" \
+                "pull unexpectedly succeeded; stderr: $HARNESS_ERR"
+        elif echo "$HARNESS_ERR" | grep -q "rsync pull failed" &&
+                [[ -z "$(ls -A "$missing_dir")" ]]; then
+            pass "pull fails when the guest workspace cannot be read"
+        else
+            fail "pull fails when the guest workspace cannot be read" "stderr: $HARNESS_ERR"
+        fi
+        rm -rf "$missing_dir"
+        coop_exec sudo mv /workspace.moved /workspace ||
+            fail "restore the guest workspace" "stderr: $(guest_stderr)"
+    else
+        fail "move the guest workspace aside" "stderr: $(guest_stderr)"
+    fi
+
     # A destination populated by an affected older release may contain active
     # Git configuration. Pull must reject a nonempty destination without
     # invoking host Git. The clean-filter fixture models a legacy destination,

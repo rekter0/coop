@@ -347,9 +347,14 @@ pub fn pull(running: &RunningInstance, dir: Option<&str>, force: bool) -> Result
         dest_dir.display()
     );
 
-    rsync_pull(target, &state.guest_path, &dest_dir, &operation)?;
-
-    tracing::info!("Pull complete");
+    match rsync_pull(target, &state.guest_path, &dest_dir, &operation)? {
+        PullTransfer::Complete => tracing::info!("Pull complete"),
+        PullTransfer::Partial(partial) => tracing::warn!(
+            "Pull incomplete: {} Everything else was pulled into {}.",
+            partial.describe(),
+            dest_dir.display()
+        ),
+    }
     Ok(())
 }
 
@@ -625,12 +630,64 @@ fn rsync_to_guest(
     Ok(())
 }
 
+/// How the guest-to-staging rsync ended when it left a usable staging tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullTransfer {
+    Complete,
+    Partial(PartialTransfer),
+}
+
+/// Why rsync left entries out of a transfer it otherwise completed. rsync
+/// skips such an entry, continues with the rest, and reports the omission
+/// only through its exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartialTransfer {
+    /// Exit 23: errors on individual entries.
+    EntryErrors,
+    /// Exit 24: source files vanished after rsync listed them.
+    VanishedFiles,
+}
+
+impl PartialTransfer {
+    /// What rsync reported, for the user. The exit code does not say which
+    /// entries or why; rsync's own messages, printed above this one, do.
+    fn describe(self) -> &'static str {
+        match self {
+            Self::EntryErrors => {
+                "rsync could not transfer some entries and skipped them (exit code 23); \
+                 its messages above name each one. A common cause is files the guest user \
+                 cannot read, such as root-owned output from Docker or sudo."
+            }
+            Self::VanishedFiles => {
+                "some guest files disappeared while rsync was transferring them and were \
+                 skipped (exit code 24); its messages above name each one. Pull again for \
+                 a consistent copy."
+            }
+        }
+    }
+}
+
+/// Classify the guest-to-staging rsync by its exit code and whether it
+/// staged anything. Exits 23 and 24 mean rsync skipped individual entries and
+/// transferred the rest, so a staging tree with content is usable. rsync also
+/// exits 23 when it could read nothing at all, such as a missing or
+/// unreadable guest workspace; that stages nothing and stays a failure, like
+/// every other exit code and death by signal (`None`).
+fn classify_pull_transfer(code: Option<i32>, staged_anything: bool) -> Result<PullTransfer> {
+    match code {
+        Some(0) => Ok(PullTransfer::Complete),
+        Some(23) if staged_anything => Ok(PullTransfer::Partial(PartialTransfer::EntryErrors)),
+        Some(24) if staged_anything => Ok(PullTransfer::Partial(PartialTransfer::VanishedFiles)),
+        Some(_) | None => bail!("rsync pull failed"),
+    }
+}
+
 fn rsync_pull(
     target: &SshTarget,
     guest_path: &GuestPath,
     dest: &Path,
     operation: &PullOperation,
-) -> Result<()> {
+) -> Result<PullTransfer> {
     require_guest_rsync(target)?;
     let mut args = rsync_pull_args(target)?;
     args.push(format!("{}:{guest_path}/", target.addr()));
@@ -640,16 +697,23 @@ fn rsync_pull(
     let mut staging = operation.staging()?;
     args.push(format!("{}/", staging.path()?.display()));
 
+    let mut transfer = PullTransfer::Complete;
     let result = (|| {
         let mut command = locked_rsync_command(target, &args, operation)?;
         let status = command.status().context("Failed to run rsync")?;
 
-        if !status.success() {
-            bail!("rsync pull failed");
-        }
+        // A partial transfer still installs what arrived. The guest gains
+        // nothing by forcing one: it already chooses everything a complete
+        // transfer stages, and rsync never leaves an unfinished file in place.
+        let staged_anything = fs::read_dir(staging.path()?)
+            .and_then(|mut entries| entries.next().transpose())
+            .context("Failed to inspect pull staging directory")?
+            .is_some();
+        transfer = classify_pull_transfer(status.code(), staged_anything)?;
         install_staged_pull(target, staging.path()?, dest, operation)
     })();
-    staging.finish(result)
+    staging.finish(result)?;
+    Ok(transfer)
 }
 
 fn rsync_pull_args(target: &SshTarget) -> Result<Vec<String>> {
@@ -2961,6 +3025,60 @@ Host coop-other\n\
         assert!(!pull_destination_is_nonempty(&empty).unwrap());
         assert!(pull_destination_is_nonempty(&nonempty).unwrap());
         assert!(pull_destination_is_nonempty(&not_directory).is_err());
+    }
+
+    #[test]
+    fn pull_transfer_keeps_partial_transfers_and_rejects_other_failures() {
+        // An empty guest workspace is a complete transfer of nothing.
+        for staged_anything in [true, false] {
+            assert_eq!(
+                classify_pull_transfer(Some(0), staged_anything).unwrap(),
+                PullTransfer::Complete
+            );
+        }
+        assert_eq!(
+            classify_pull_transfer(Some(23), true).unwrap(),
+            PullTransfer::Partial(PartialTransfer::EntryErrors)
+        );
+        assert_eq!(
+            classify_pull_transfer(Some(24), true).unwrap(),
+            PullTransfer::Partial(PartialTransfer::VanishedFiles)
+        );
+        // rsync also exits 23 when the guest workspace itself is missing or
+        // unreadable. Nothing is staged then, so nothing was pulled.
+        for code in [Some(23), Some(24)] {
+            let error = classify_pull_transfer(code, false).unwrap_err().to_string();
+            assert_eq!(error, "rsync pull failed", "{code:?}");
+        }
+        // Usage, protocol, I/O, timeout, and SSH failures, and death by signal.
+        for code in [
+            Some(1),
+            Some(2),
+            Some(11),
+            Some(12),
+            Some(22),
+            Some(25),
+            Some(30),
+            Some(255),
+            None,
+        ] {
+            for staged_anything in [true, false] {
+                let error = classify_pull_transfer(code, staged_anything)
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(error, "rsync pull failed", "{code:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_transfer_descriptions_name_their_exit_code() {
+        let entry_errors = PartialTransfer::EntryErrors.describe();
+        assert!(entry_errors.contains("exit code 23"), "{entry_errors}");
+        assert!(entry_errors.contains("skipped"), "{entry_errors}");
+        let vanished = PartialTransfer::VanishedFiles.describe();
+        assert!(vanished.contains("exit code 24"), "{vanished}");
+        assert!(vanished.contains("disappeared"), "{vanished}");
     }
 
     #[test]

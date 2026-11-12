@@ -759,6 +759,14 @@ best-effort `.git` filters are not a guarantee that the result contains no Git
 administration aliases, and pull does not sanitize repositories created by an
 older vulnerable release.
 
+Pull skips entries that rsync cannot transfer and copies the rest. The usual
+cause is files the guest user cannot read, such as root-owned output from
+Docker or `sudo`; files that disappear during the transfer are skipped the
+same way. rsync names each skipped entry, coop warns that the pull is
+incomplete, and the command still exits 0. To pull root-owned files, make them
+readable by the guest user first, for example with
+`coop exec NAME -- sudo chown -R ubuntu /workspace`.
+
 ### `editor`
 
 Open VS Code or Zed connected to the guest VM over SSH, or use `--web` to run

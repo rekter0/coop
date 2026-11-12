@@ -134,6 +134,13 @@ refuses a nonempty destination unless `--force` is supplied. `--force`
 authorizes overwriting matching destination files; it does not disable transfer
 checks or make the received files trusted.
 
+Pull copies what rsync can transfer and skips the rest. Files the guest user
+cannot read (root-owned output from Docker or `sudo` is the common case) and
+files that disappear mid-transfer are left out; rsync names each one, coop
+warns that the pull is incomplete, and the command exits 0. Other transfer
+failures, and a transfer that brings nothing over (for example a missing or
+unreadable guest workspace), still fail the pull and install nothing.
+
 Everything returned by pull is controlled by the guest and may be malicious.
 Review the result before executing it or interpreting it with Git, an editor, a
 build tool, a shell, or another host application. Upgrading coop does not repair

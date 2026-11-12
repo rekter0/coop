@@ -68,6 +68,14 @@ launched it.
   interrupted transfers cannot accumulate additional staging trees. Writer
   subprocesses inherit the operation lock; a retry times out rather than
   removing staging that an orphaned writer may still be using.
+  A partial transfer (rsync exit 23 or 24: entries it could not read, or
+  that vanished) that staged at least one entry still installs the staged
+  entries, with a warning. This
+  gives the guest nothing new: the guest already chooses everything a
+  complete transfer stages, rsync leaves no unfinished file in the staging
+  tree, and the staged tree passes through the same host-side installation.
+  Every other rsync failure, and a partial transfer that staged nothing,
+  discards the staging tree and fails the pull.
   Those filters are
   defense-in-depth, not a guarantee across every transport, Git, and filesystem
   naming behavior. Treat every pulled file and the resulting directory as
