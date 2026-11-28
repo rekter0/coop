@@ -1,7 +1,9 @@
 # omp Integration
 
 coop installs [omp](https://github.com/can1357/oh-my-pi) (oh-my-pi) into
-every guest image and gives you a dedicated `coop omp` launcher. This guide
+guest images by default (`coop setup --agent omp` selects it explicitly; see
+[Choose coding agents](images-and-profiles.md#choose-coding-agents)) and gives
+you a dedicated `coop omp` launcher. This guide
 covers the command, the configuration that controls what gets injected into
 the guest, and the bootstrap sequence that runs when a VM starts.
 
@@ -213,8 +215,8 @@ omp checks for updates at startup but does not install them on its own. To
 update a running VM, run `omp update` inside it, or from the host:
 
 ```bash
-coop agent update --omp
-coop agent update --check   # compare against the latest GitHub release
+coop agent update --agent omp
+coop agent status --agent omp   # compare against the latest GitHub release
 ```
 
 `omp update` replaces the binary under the guest user's home, so it needs no

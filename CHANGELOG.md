@@ -13,8 +13,8 @@
   including the `agent.db` credential store (set to `0600`), merges host
   `mcp.json` and `[omp.mcp_servers]` into the guest `mcp.json`, forwards
   `env_forward` provider keys, and installs configured marketplaces/plugins on
-  first boot. `coop agent update --omp` runs `omp update`, and
-  `--check` compares omp against its latest GitHub release. Existing images
+  first boot. `coop agent update --agent omp` runs `omp update`, and
+  `coop agent status` compares omp against its latest GitHub release. Existing images
   need `coop setup --rebuild`; existing VMs also need
   `coop restore <vm> --image <image> --reprovision` (or destroy/recreate).
   In isolated Firecracker network mode omp is unsupported, like Grok Build:
@@ -30,12 +30,17 @@
   `settings.json` while keeping the guest `packages` list, merges host
   `mcp.json` and `[pi.mcp_servers]` into the guest `mcp.json` (SSE servers are
   rejected), forwards `env_forward` provider keys, and installs `packages`
-  (`npm:`/`git:` sources) on first boot. `coop agent update --pi` runs
-  `pi update`, and `--check` compares pi against its latest GitHub release.
+  (`npm:`/`git:` sources) on first boot. `coop agent update --agent pi` runs
+  `pi update`, and `coop agent status` compares pi against its latest GitHub
+  release.
   Existing images need `coop setup --rebuild`; existing VMs also need
   `coop restore <vm> --image <image> --reprovision` (or destroy/recreate).
   In isolated Firecracker network mode pi is unsupported, like Grok Build:
   `coop pi` refuses to launch and `auth.json` is not copied into the guest.
+- **omp and pi in selective images** — `coop setup --agent omp` and
+  `--agent pi` select them like the other agents; new images include all five
+  by default. A VM whose image omits an agent rejects `coop <agent>`,
+  `coop agent update --agent <agent>`, and its boot-time configuration.
 - **`[readonly_mount]`** — a config section that shows one host directory,
   read-only, to every VM at `guest_path`, existing VMs included from their next
   start. On Linux/Firecracker coop rebuilds a read-only ext4 drive from the
@@ -79,6 +84,28 @@
   locale over SSH no longer triggers `bash: warning: setlocale: LC_ALL: cannot
   change locale` in every guest shell. Existing images pick it up on their
   next rebuild.
+
+### Changed
+
+- Simplify agent maintenance commands. Select agents with repeatable
+  `--agent <claude|codex|grok|omp|pi>` arguments, use `coop agent status` for
+  the former `agent update --check` report, and run `coop agent update`
+  immediately without a confirmation prompt. Remove the `--claude`, `--codex`,
+  `--grok`, `--omp`, `--pi`, `--check`, and `--yes` update flags.
+- Remove `coop quickstart`. Run `coop setup` once, then `coop up` from the
+  project directory and launch an agent with `coop codex`, `coop claude`, or
+  `coop grok` (pass the VM name when several are running). For a scratch VM,
+  use a dedicated empty directory with `coop up` so no project files are copied.
+
+### Removed
+
+- Remove the `coop ssh` and `coop ls` aliases. Use `coop shell` and `coop list`,
+  respectively.
+- Remove the `coop vscode` alias. Update scripts to use `coop editor` for
+  automatic editor selection or `coop editor --editor code` to select VS Code.
+- Remove `coop claude-agents` and `coop ca`. Open `coop claude` and press Left
+  Arrow for Agent View. Scripts can use `coop claude NAME -- agents` for direct
+  launch; this requires an explicit running instance name.
 
 ## v0.10.0
 

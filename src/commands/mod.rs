@@ -12,22 +12,20 @@ mod lifecycle;
 mod model;
 mod profiles;
 mod proxy;
-mod quickstart;
 
 pub(crate) use admin::{UninstallOpts, cmd_init, cmd_uninstall, cmd_validate};
-pub(crate) use agent::{AgentSelection, AgentUpdateOpts, cmd_agent_update};
+pub(crate) use agent::{Agent, AgentSelection, cmd_agent_status, cmd_agent_update};
 pub(crate) use github::cmd_github;
 pub(crate) use lifecycle::{
     ProfileImageTarget, ProjectTransport, ReprovisionOpts, ResizeOpts, RestoreMode, RestoreOpts,
     StartOpts, UpOpts, UpRuntimeOpts, apply_runtime_guest_env, apply_vm_overrides,
     cmd_agent_launch, cmd_commit, cmd_destroy, cmd_exec, cmd_list, cmd_network, cmd_resize,
-    cmd_restore, cmd_shell, cmd_start, cmd_status, cmd_stop, cmd_up, open_agent_session,
-    preflight_start_target, prepare_session_from_target, prepend_binary, resolve_running,
+    cmd_restore, cmd_shell, cmd_start, cmd_status, cmd_stop, cmd_up, preflight_start_target,
+    prepare_session_from_target, resolve_running,
 };
 pub(crate) use model::cmd_model;
 pub(crate) use profiles::{cmd_images, cmd_profiles};
 pub(crate) use proxy::cmd_proxy;
-pub(crate) use quickstart::{QuickstartOpts, cmd_quickstart};
 
 use std::collections::BTreeMap;
 
@@ -62,7 +60,6 @@ fn purge_all_data(be: &backend::PlatformBackend, cfg: &config::CoopConfig) -> Re
         if let Ok(target) = be.ssh_target(cfg, inst) {
             port_forward::teardown_ssh_forwards(inst, &target);
         }
-        crate::proxy::stop(inst);
         be.destroy_instance(cfg, inst)?;
         workspace::remove_ssh_config(inst)?;
     }
@@ -82,7 +79,13 @@ fn purge_all_data(be: &backend::PlatformBackend, cfg: &config::CoopConfig) -> Re
         // Instance dirs may be root-owned (Firecracker) or user-owned (Lima)
         if let Err(e) = std::fs::remove_dir_all(&instances_dir) {
             tracing::debug!("User remove_dir_all failed, trying sudo: {e}");
-            if let Err(e) = Cmd::new("rm").arg("-rf").arg(&instances_dir).sudo().run() {
+            if let Err(e) = Cmd::new("rm")
+                .arg("-rf")
+                .arg("--")
+                .arg(&instances_dir)
+                .sudo()
+                .run()
+            {
                 tracing::debug!(
                     "Failed to remove instances dir {} (non-fatal): {e}",
                     instances_dir.display()

@@ -53,13 +53,34 @@ IFS= read -r -t 15 password
 [[ $password =~ ^[a-f0-9]{64}$ ]]
 lease_deadline=$((SECONDS + 15))
 lease() {
-    if IFS= read -r -t 1 heartbeat; then
-        [[ $heartbeat == alive ]] || exit 0
+    local heartbeat= read_status
+    # Each heartbeat is one byte, so a timed read cannot leave a partial
+    # line that must be joined to the next read. -n works in guest Bash.
+    if IFS= read -r -n 1 -t 1 heartbeat; then
+        if [[ $heartbeat != a ]]; then
+            printf 'cancelled lease_bad_heartbeat\n' || true
+            exit 0
+        fi
         lease_deadline=$((SECONDS + 15))
+        return
     else
         read_status=$?
-        # EOF cancels immediately; a read timeout still honors the lease.
-        ((read_status > 128 && SECONDS < lease_deadline)) || exit 0
+    fi
+    # EOF cancels immediately; a read timeout still honors the lease.
+    if ((read_status <= 128)); then
+        printf 'cancelled lease_stdin_eof\n' || true
+        exit 0
+    fi
+    # Keep a valid byte if Bash reports it while a timed read completes.
+    if [[ -n $heartbeat ]]; then
+        if [[ $heartbeat != a ]]; then
+            printf 'cancelled lease_bad_heartbeat\n' || true
+            exit 0
+        fi
+        lease_deadline=$((SECONDS + 15))
+    elif ((SECONDS >= lease_deadline)); then
+        printf 'cancelled lease_expired\n' || true
+        exit 0
     fi
 }
 observe_launch() {
@@ -70,12 +91,23 @@ observe_launch() {
         printf 'launched\n'
     fi
 }
+launch_child_running() {
+    local job
+    # The shell tracks its background child independently of signal permission.
+    # A kill -0 check can fail while the privileged launcher is still running.
+    while IFS= read -r job; do
+        if [[ $job == "$1" ]]; then
+            return 0
+        fi
+    done < <(jobs -pr)
+    return 1
+}
 
-version=4.145.2
+version=4.146.0
 reason=unsupported_architecture
 case $(uname -m) in
-    x86_64) arch=amd64; checksum=2f6db6c3e8b733dd6b3aeee83532e148b2bae2e392353ba85452d03572348962 ;;
-    aarch64|arm64) arch=arm64; checksum=e867a34416e2da4a83496b09580001893e7a4e5bb58a0624c4fcd22819e7d53d ;;
+    x86_64) arch=amd64; checksum=cf7e82ca5fe1df664d43a43d900c3c9710f8f3403a5e8d0e18f6a12d10d7401b ;;
+    aarch64|arm64) arch=arm64; checksum=3df88f7f1feecce3583ab0109c5f6bf14f90ae3a44939b4257ccd9850ef37a6e ;;
     *) exit 64 ;;
 esac
 reason=project_missing
@@ -190,7 +222,7 @@ setsid sudo -n systemd-run --quiet --collect --wait --pipe --service-type=exec \
     </dev/null >/dev/null 2>&1 9>&- &
 child=$!
 ready=0
-while kill -0 "$child" 2>/dev/null; do
+while launch_child_running "$child"; do
     observe_launch
     if [[ $service_started == 1 && $ready == 0 ]] && curl -q --silent --fail --max-time 1 \
         --unix-socket "$socket" http://localhost/healthz >/dev/null; then

@@ -13,6 +13,13 @@ mod commands;
 mod completions;
 pub mod config;
 mod creation_hooks;
+mod firecracker_install;
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "Firecracker-only"))]
+mod firecracker_jail;
+#[cfg(target_os = "linux")]
+mod firecracker_runtime;
+#[cfg_attr(target_os = "macos", expect(dead_code, reason = "Firecracker-only"))]
+mod firecracker_service;
 mod fs_util;
 mod github_assignment;
 mod github_pat;
@@ -22,6 +29,7 @@ mod guest;
 mod guest_env_state;
 pub mod guest_files;
 mod host_tool;
+mod model_apply;
 mod model_state;
 mod naming;
 mod openssh;
@@ -35,13 +43,11 @@ mod process_output;
 mod proxy;
 mod proxy_state;
 mod remote_command;
+mod restore_intent;
 mod secret_store;
 mod sha256_hash;
 // Lima is an interactive CLI workflow — stderr output is intentional user communication.
-#[cfg_attr(
-    all(not(target_os = "macos"), not(test)),
-    expect(dead_code, reason = "Lima-only")
-)]
+#[cfg(any(target_os = "macos", test))]
 #[expect(
     clippy::print_stderr,
     reason = "lima setup is interactive CLI — stderr is user communication"
@@ -64,6 +70,7 @@ mod setup;
 mod setup_tool;
 mod shell;
 mod ssh;
+pub use ssh::SshExit;
 #[cfg(test)]
 mod test_support;
 mod update;
@@ -83,13 +90,13 @@ use clap_complete::engine::ArgValueCandidates;
 
 use backend::VmBackend as _;
 use commands::{
-    AgentUpdateOpts, ProfileImageTarget, ProjectTransport, QuickstartOpts, ReprovisionOpts,
-    ResizeOpts, RestoreMode, RestoreOpts, StartOpts, UninstallOpts, UpOpts, UpRuntimeOpts,
-    apply_runtime_guest_env, apply_vm_overrides, cmd_agent_launch, cmd_agent_update, cmd_commit,
-    cmd_destroy, cmd_exec, cmd_github, cmd_images, cmd_init, cmd_list, cmd_model, cmd_network,
-    cmd_profiles, cmd_proxy, cmd_quickstart, cmd_resize, cmd_restore, cmd_shell, cmd_start,
-    cmd_status, cmd_stop, cmd_uninstall, cmd_up, cmd_validate, open_agent_session,
-    preflight_start_target, prepend_binary, resolve_running,
+    Agent, AgentSelection, ProfileImageTarget, ProjectTransport, ReprovisionOpts, ResizeOpts,
+    RestoreMode, RestoreOpts, StartOpts, UninstallOpts, UpOpts, UpRuntimeOpts,
+    apply_runtime_guest_env, apply_vm_overrides, cmd_agent_launch, cmd_agent_status,
+    cmd_agent_update, cmd_commit, cmd_destroy, cmd_exec, cmd_github, cmd_images, cmd_init,
+    cmd_list, cmd_model, cmd_network, cmd_profiles, cmd_proxy, cmd_resize, cmd_restore, cmd_shell,
+    cmd_start, cmd_status, cmd_stop, cmd_uninstall, cmd_up, cmd_validate, preflight_start_target,
+    resolve_running,
 };
 
 #[derive(Parser)]
@@ -171,6 +178,9 @@ enum Commands {
         /// Clone a git repository into /workspace instead of copying a local project directory
         #[arg(long, conflicts_with_all = ["dir", "copy", "mount"])]
         git_repo: Option<String>,
+        /// Bind this stored PAT entry to a newly created VM before its first clone
+        #[arg(long, value_parser = github_repo::RepoSlug::parse_cli, conflicts_with = "no_github")]
+        pat_entry: Option<github_repo::RepoSlug>,
         /// Number of vCPUs (overrides config when creating a new instance)
         #[arg(long)]
         vcpus: Option<u8>,
@@ -203,8 +213,7 @@ enum Commands {
         /// Skip `.git/` when copying/syncing local directories
         #[arg(long)]
         exclude_git: bool,
-        /// Suppress the interactive prompt to set up a scoped GitHub PAT
-        /// when one is missing for the resolved repo.
+        /// Suppress the interactive VM PAT binding prompt; keep an existing binding
         #[arg(long)]
         no_prompt: bool,
         /// Forward a guest port to the host (`GUEST[:HOST]`, repeatable).
@@ -221,17 +230,6 @@ enum Commands {
         #[arg(long = "env", value_name = "KEY=VALUE")]
         guest_env: Vec<String>,
     },
-    /// One-shot: ensure default image, start an instance for cwd, launch Claude.
-    ///
-    /// Re-runnable: if an instance already exists for the current workspace it
-    /// is reconnected (running) or restarted (stopped) instead of being
-    /// recreated. For per-instance tuning (profiles, mounts, image, ...) use
-    /// `coop setup` / `coop up` directly.
-    Quickstart {
-        /// Skip mounting the current directory as the workspace.
-        #[arg(long)]
-        no_workspace: bool,
-    },
     /// Check prerequisites, install Firecracker, fetch kernel and build template rootfs
     Setup {
         /// Skip confirmation prompts (accept all)
@@ -246,6 +244,9 @@ enum Commands {
         /// Force rebuild of template rootfs
         #[arg(long)]
         rebuild: bool,
+        /// Coding agents to install (repeatable; default: all on new images).
+        #[arg(long = "agent", value_enum)]
+        agent: Vec<agents::AgentId>,
         /// Install profiles (comma-separated: python,node,c,fuzz,rust,go)
         #[arg(
             long,
@@ -302,8 +303,7 @@ enum Commands {
         /// `--forward-port 3000:3001` forwards guest 3000 to host 3001.
         #[arg(long, value_parser = config::PortForward::parse)]
         forward_port: Vec<config::PortForward>,
-        /// Suppress the interactive prompt to set up a scoped GitHub PAT
-        /// when one is missing for the resolved repo.
+        /// Suppress the interactive VM PAT binding prompt; keep an existing binding
         #[arg(long)]
         no_prompt: bool,
         /// Shell command to run inside the guest after boot (overrides
@@ -318,7 +318,6 @@ enum Commands {
         guest_env: Vec<String>,
     },
     /// Open an interactive shell in the VM (or run a command non-interactively)
-    #[command(alias = "ssh")]
     Shell {
         /// Instance name (required if multiple instances exist)
         #[arg(
@@ -342,22 +341,6 @@ enum Commands {
         #[arg(long)]
         ask: bool,
         /// Extra arguments passed to `claude`
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Open the Claude Code agent view inside the VM (`claude agents`)
-    #[command(
-        alias = "ca",
-        after_help = "If the remote TUI stops responding, type Enter, then ~. to disconnect. If your terminal remains broken afterward, run `stty sane`."
-    )]
-    ClaudeAgents {
-        /// Instance name (required if multiple instances exist)
-        #[arg(
-            value_parser = config::InstanceName::new,
-            add = ArgValueCandidates::new(completions::running_instance_candidates),
-        )]
-        name: Option<config::InstanceName>,
-        /// Extra arguments passed to `claude agents`
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -438,12 +421,11 @@ enum Commands {
             add = ArgValueCandidates::new(completions::instance_candidates),
         )]
         name: Option<config::InstanceName>,
-        /// Also remove template, kernel, and Firecracker binary
-        #[arg(long)]
+        /// Destroy every instance and remove shared images, SSH keys, and backend data
+        #[arg(long, conflicts_with = "name")]
         all: bool,
     },
     /// List instances by name, state, and network mode
-    #[command(alias = "ls")]
     List {
         /// Emit machine-readable JSON instead of the text table
         #[arg(long)]
@@ -497,7 +479,7 @@ enum Commands {
         #[command(subcommand)]
         action: Option<ModelAction>,
     },
-    /// Stream VM serial console logs
+    /// Show VM console logs
     Logs {
         /// Instance name (required if multiple instances exist)
         #[arg(
@@ -505,7 +487,7 @@ enum Commands {
             add = ArgValueCandidates::new(completions::instance_candidates),
         )]
         name: Option<config::InstanceName>,
-        /// Follow log output
+        /// Follow log output (requires a running VM)
         #[arg(short, long)]
         follow: bool,
     },
@@ -562,7 +544,6 @@ enum Commands {
         command: Vec<String>,
     },
     /// Open a host editor over SSH, or a browser editor with --web
-    #[command(alias = "vscode")]
     Editor {
         /// Instance name (required if multiple instances exist)
         #[arg(
@@ -777,7 +758,7 @@ scripts after upgrading coop. Alternatively, generate them on shell startup:
 enum AgentAction {
     /// Update coding agent(s) to the latest version inside the VM.
     ///
-    /// With no agent flag, Claude Code, Codex, Grok Build, omp, and pi are updated.
+    /// With no --agent selector, every agent included in the VM image is updated.
     /// The VM must be running.
     Update {
         /// Instance name (required if multiple instances exist)
@@ -786,54 +767,25 @@ enum AgentAction {
             add = ArgValueCandidates::new(completions::running_instance_candidates),
         )]
         name: Option<config::InstanceName>,
-        #[command(flatten)]
-        agents: AgentFlags,
-        /// Only report installed vs. latest versions — change nothing
-        #[arg(long)]
-        check: bool,
-        /// Skip the confirmation prompt
-        #[arg(short = 'y', long)]
-        yes: bool,
+        /// Agent to update (repeatable; default: every agent in the VM image)
+        #[arg(long, value_enum)]
+        agent: Vec<Agent>,
     },
-}
-
-/// Per-agent selection flags for `coop agent update`.
-#[derive(clap::Args, Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent CLI switches, one per agent, not mutually exclusive states"
-)]
-struct AgentFlags {
-    /// Update Claude Code (default: update every agent)
-    #[arg(long)]
-    claude: bool,
-    /// Update Codex (default: update every agent)
-    #[arg(long)]
-    codex: bool,
-    /// Update Grok Build (default: update every agent)
-    #[arg(long)]
-    grok: bool,
-    /// Update omp (default: update every agent)
-    #[arg(long)]
-    omp: bool,
-    /// Update pi (default: update every agent)
-    #[arg(long)]
-    pi: bool,
-}
-
-impl AgentFlags {
-    /// The agents whose flag is set, in [`agents::AgentKind::ALL`] order.
-    fn named(self) -> impl Iterator<Item = agents::AgentKind> {
-        agents::AgentKind::ALL
-            .into_iter()
-            .filter(move |agent| match agent {
-                agents::AgentKind::Claude => self.claude,
-                agents::AgentKind::Codex => self.codex,
-                agents::AgentKind::Grok => self.grok,
-                agents::AgentKind::Omp => self.omp,
-                agents::AgentKind::Pi => self.pi,
-            })
-    }
+    /// Report installed and latest coding-agent versions without changing them.
+    ///
+    /// With no --agent selector, every agent included in the VM image is reported.
+    /// The VM must be running.
+    Status {
+        /// Instance name (required if multiple instances exist)
+        #[arg(
+            value_parser = config::InstanceName::new,
+            add = ArgValueCandidates::new(completions::running_instance_candidates),
+        )]
+        name: Option<config::InstanceName>,
+        /// Agent to report (repeatable; default: every agent in the VM image)
+        #[arg(long, value_enum)]
+        agent: Vec<Agent>,
+    },
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -1144,7 +1096,22 @@ pub fn run() -> Result<()> {
         );
     }
 
+    // Recovery must remain available when a saved Lima specification is
+    // unsafe or damaged. These commands do not start a guest or resolve
+    // `cmd:` credentials from the configuration.
+    #[cfg(target_os = "macos")]
+    let recovery_command = matches!(
+        &cli.command,
+        Commands::Stop { .. }
+            | Commands::Destroy { all: false, .. }
+            | Commands::List { .. }
+            | Commands::Status { .. }
+    );
     let mut cfg = config::CoopConfig::load(&cli.config)?;
+    #[cfg(target_os = "macos")]
+    if !recovery_command {
+        lima::check_writable_mounts(&cfg, &[])?;
+    }
     #[cfg(target_os = "linux")]
     if matches!(&cli.command, Commands::Setup { .. }) {
         setup::preflight_bootstrap(&cfg)?;
@@ -1154,7 +1121,9 @@ pub fn run() -> Result<()> {
         private_storage::prepare(&cfg).context("Failed to prepare private coop storage")?;
     }
     #[cfg(target_os = "macos")]
-    private_storage::prepare(&cfg).context("Failed to prepare private coop storage")?;
+    if !recovery_command {
+        private_storage::prepare(&cfg).context("Failed to prepare private coop storage")?;
+    }
     cli.command.apply_github_override(&mut cfg);
     update::maybe_print_notify(&cfg.updates);
     #[cfg(target_os = "linux")]
@@ -1187,6 +1156,7 @@ pub fn run() -> Result<()> {
             mount,
             extra_mount,
             git_repo,
+            pat_entry,
             vcpus,
             mem,
             disk,
@@ -1200,7 +1170,7 @@ pub fn run() -> Result<()> {
             post_start,
             guest_env: _,
         } => {
-            cfg.validate_and_warn()?;
+            cfg.validate_host_only_and_warn()?;
             let transport = match (copy, mount) {
                 (_, true) => ProjectTransport::Mount,
                 (_, false) => ProjectTransport::Copy,
@@ -1224,6 +1194,7 @@ pub fn run() -> Result<()> {
                 transport,
                 extra_mount,
                 git_repo: git_repo.as_deref(),
+                pat_entry: pat_entry.as_ref(),
                 vcpus,
                 mem,
                 disk,
@@ -1241,14 +1212,12 @@ pub fn run() -> Result<()> {
             };
             cmd_up(&be, &mut cfg, &cli.config, &opts)
         }
-        Commands::Quickstart { no_workspace } => {
-            cmd_quickstart(&be, &mut cfg, &cli.config, &QuickstartOpts { no_workspace })
-        }
         Commands::Setup {
             yes,
             vcpus,
             mem,
             rebuild,
+            agent,
             profile,
             extra_packages,
             post_install,
@@ -1257,25 +1226,29 @@ pub fn run() -> Result<()> {
             guest_user,
             builder_timeout,
         } => {
-            cfg.validate_and_warn()?;
             apply_vm_overrides(&mut cfg, vcpus, mem, template_size)?;
             // Resolve profile names once at the CLI boundary.
             let resolved_profiles = guest::resolve_profiles(&profile, &cfg.profiles)?;
             let resolved_guest_user = guest_user.unwrap_or_default();
             let _guard = signal::install_handlers();
-            be.setup(
-                &cfg,
-                &setup::SetupOptions {
-                    skip_confirm: yes,
-                    rebuild,
-                    profiles: resolved_profiles,
-                    extra_packages,
-                    post_install: post_install.map(PathBuf::from),
-                    image,
-                    guest_user: resolved_guest_user,
-                    builder_timeout,
+            let setup_options = setup::SetupOptions {
+                skip_confirm: yes,
+                rebuild,
+                agents: if agent.is_empty() {
+                    None
+                } else {
+                    Some(agents::AgentSet::new(agent)?)
                 },
-            )
+                profiles: resolved_profiles,
+                extra_packages,
+                post_install: post_install.map(PathBuf::from),
+                image,
+                guest_user: resolved_guest_user,
+                builder_timeout,
+            };
+            let effective_agents = setup::preflight_setup_agent_selection(&cfg, &setup_options)?;
+            cfg.validate_and_warn_for_agents(&effective_agents)?;
+            be.setup(&cfg, &setup_options)
         }
         Commands::Start {
             name,
@@ -1287,7 +1260,7 @@ pub fn run() -> Result<()> {
             guest_env: _,
             forward_port: forward_ports,
         } => {
-            cfg.validate_and_warn()?;
+            cfg.validate_host_only_and_warn()?;
             if raw_args_use_deprecated_no_claude(&raw_args) {
                 tracing::warn!(
                     "--no-claude is deprecated and will be removed in a future release; use --no-agents"
@@ -1297,6 +1270,7 @@ pub fn run() -> Result<()> {
                 name: name.as_ref(),
                 workspace_dir: workspace.as_deref(),
                 git_repo: None,
+                pat_entry: None,
                 no_agents,
                 no_prompt,
                 disk: None,
@@ -1312,36 +1286,20 @@ pub fn run() -> Result<()> {
             cmd_start(&be, &mut cfg, &start_opts).map(|_| ())
         }
         Commands::Shell { name, command } => cmd_shell(&be, &cfg, name.as_ref(), &command),
-        Commands::Claude { name, ask, args } => cmd_agent_launch(
-            &be,
-            &cfg,
-            agents::AgentKind::Claude,
-            name.as_ref(),
-            ask,
-            args,
-        ),
-        Commands::ClaudeAgents { name, mut args } => {
-            let sess = open_agent_session(&be, &cfg, name.as_ref(), agents::AgentKind::Claude)?;
-            args.insert(0, "agents".to_string());
-            let claude_bin = guest::GuestUser::new(sess.target.user().as_ref())?.claude_bin();
-            ssh::run_interactive(&sess, &prepend_binary(claude_bin.as_ref(), args))
+        Commands::Claude { name, ask, args } => {
+            cmd_agent_launch(&be, &cfg, agents::AgentId::Claude, name.as_ref(), ask, args)
         }
-        Commands::Codex { name, ask, args } => cmd_agent_launch(
-            &be,
-            &cfg,
-            agents::AgentKind::Codex,
-            name.as_ref(),
-            ask,
-            args,
-        ),
+        Commands::Codex { name, ask, args } => {
+            cmd_agent_launch(&be, &cfg, agents::AgentId::Codex, name.as_ref(), ask, args)
+        }
         Commands::Grok { name, ask, args } => {
-            cmd_agent_launch(&be, &cfg, agents::AgentKind::Grok, name.as_ref(), ask, args)
+            cmd_agent_launch(&be, &cfg, agents::AgentId::Grok, name.as_ref(), ask, args)
         }
         Commands::Omp { name, ask, args } => {
-            cmd_agent_launch(&be, &cfg, agents::AgentKind::Omp, name.as_ref(), ask, args)
+            cmd_agent_launch(&be, &cfg, agents::AgentId::Omp, name.as_ref(), ask, args)
         }
         Commands::Pi { name, ask, args } => {
-            cmd_agent_launch(&be, &cfg, agents::AgentKind::Pi, name.as_ref(), ask, args)
+            cmd_agent_launch(&be, &cfg, agents::AgentId::Pi, name.as_ref(), ask, args)
         }
         Commands::Stop { name } => {
             let inst = cfg.resolve_instance(name.as_ref())?;
@@ -1368,34 +1326,38 @@ pub fn run() -> Result<()> {
             no_agents,
         ),
         Commands::Agent {
-            action:
-                AgentAction::Update {
-                    name,
-                    agents,
-                    check,
-                    yes,
-                },
-        } => cmd_agent_update(
-            &be,
-            &cfg,
-            name.as_ref(),
-            &AgentUpdateOpts {
-                selection: commands::AgentSelection::new(agents.named()),
-                check,
-                yes,
-            },
-        ),
+            action: AgentAction::Update { name, agent },
+        } => cmd_agent_update(&be, &cfg, name.as_ref(), &AgentSelection::new(agent)),
+        Commands::Agent {
+            action: AgentAction::Status { name, agent },
+        } => cmd_agent_status(&be, &cfg, name.as_ref(), &AgentSelection::new(agent)),
         Commands::Model { name, action } => {
             cmd_model(&be, &cfg, name.as_ref(), action.map(Into::into))
         }
         Commands::Logs { name, follow } => {
-            let running = resolve_running(&be, &cfg, name.as_ref())?;
-            let mode = if follow {
-                backend::LogMode::Follow
+            if follow {
+                let running = resolve_running(&be, &cfg, name.as_ref())?;
+                be.stream_logs(&cfg, &running, backend::LogMode::Follow)
             } else {
-                backend::LogMode::Snapshot
-            };
-            be.stream_logs(&cfg, &running, mode)
+                let mut instances = cfg.list_instances()?;
+                let selected = if let Some(name) = name.as_ref() {
+                    instances.into_iter().find(|inst| &inst.name == name)
+                } else if instances.len() == 1 {
+                    instances.pop()
+                } else {
+                    None
+                };
+                if let Some(inst) = selected {
+                    if let Some(running) = be.as_running(&cfg, inst.clone())? {
+                        be.stream_logs(&cfg, &running, backend::LogMode::Snapshot)
+                    } else {
+                        be.snapshot_stopped_logs(&inst)
+                    }
+                } else {
+                    let running = resolve_running(&be, &cfg, name.as_ref())?;
+                    be.stream_logs(&cfg, &running, backend::LogMode::Snapshot)
+                }
+            }
         }
         Commands::Push {
             name,
@@ -1606,6 +1568,33 @@ mod tests {
     }
 
     #[test]
+    fn destroy_all_conflicts_with_a_named_instance() {
+        for args in [
+            ["destroy", "example", "--all"],
+            ["destroy", "--all", "example"],
+        ] {
+            assert_eq!(
+                parse_err(&args).kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+        assert!(matches!(
+            parse(&["destroy", "--all"]).command,
+            super::Commands::Destroy {
+                name: None,
+                all: true
+            }
+        ));
+        assert!(matches!(
+            parse(&["destroy", "example"]).command,
+            super::Commands::Destroy {
+                name: Some(_),
+                all: false
+            }
+        ));
+    }
+
+    #[test]
     fn codex_proxy_token_flag_requires_openai_and_excludes_api_key() {
         let cli = parse(&[
             "proxy",
@@ -1701,20 +1690,19 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(std::iter::once("coop").chain(args)).is_err());
         }
-        for command in ["editor", "vscode"] {
-            assert!(matches!(
-                parse(&[command]).command,
-                crate::Commands::Editor {
-                    web: false,
-                    port: None,
-                    ..
-                }
-            ));
-            assert!(matches!(
-                parse(&[command, "--web"]).command,
-                crate::Commands::Editor { web: true, .. }
-            ));
-        }
+        assert!(matches!(
+            parse(&["editor"]).command,
+            crate::Commands::Editor {
+                editor: None,
+                web: false,
+                port: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["editor", "--web"]).command,
+            crate::Commands::Editor { web: true, .. }
+        ));
     }
 
     #[test]
@@ -1798,11 +1786,12 @@ mod tests {
                 assert_eq!(
                     Decision::resolve(
                         &cfg,
-                        Some(&repo),
+                        &crate::pat_prompt::RepoHint::for_start(Some(repo.clone()), None, None),
+                        false,
                         PromptContext {
                             is_tty: true,
                             is_ci: false,
-                            no_prompt_flag: false,
+                            no_prompt: false,
                         },
                     ),
                     Decision::Skip,
@@ -1820,25 +1809,6 @@ mod tests {
                 expected["setup"]["prompt_for_pat"] = false.into();
                 assert_eq!(serde_json::to_value(&cfg).unwrap(), expected);
             }
-        }
-    }
-
-    #[test]
-    fn no_github_preserves_pat_forwarding_without_the_flag() {
-        let mut cfg: crate::config::CoopConfig = toml::from_str(
-            r#"[github]
-mode = "pat"
-[github.pat."owner/repo"]
-token = "test-pat"
-"#,
-        )
-        .unwrap();
-        let repo = crate::github_repo::RepoSlug::new("owner/repo").unwrap();
-        for command in ["up", "start", "list"] {
-            parse(&[command]).command.apply_github_override(&mut cfg);
-            let env =
-                crate::backend::prepare_env_forwarding(&cfg, Some(&repo), false, false).unwrap();
-            assert!(env.contains("GITHUB_TOKEN"));
         }
     }
 
@@ -1918,16 +1888,12 @@ token = "test-pat"
     }
 
     #[test]
-    fn agent_update_parses_name_and_flags() {
-        let cli = parse(&["agent", "update", "myvm", "--codex", "--check"]);
+    fn agent_update_parses_name_and_repeatable_selector() {
+        let cli = parse(&[
+            "agent", "update", "myvm", "--agent", "codex", "--agent", "claude",
+        ]);
         let super::Commands::Agent {
-            action:
-                super::AgentAction::Update {
-                    name,
-                    agents,
-                    check,
-                    yes,
-                },
+            action: super::AgentAction::Update { name, agent },
         } = cli.command
         else {
             panic!("expected Agent::Update variant");
@@ -1936,65 +1902,68 @@ token = "test-pat"
             name.as_ref().map(super::config::InstanceName::as_str),
             Some("myvm")
         );
-        assert_eq!(
-            agents.named().collect::<Vec<_>>(),
-            [crate::agents::AgentKind::Codex]
-        );
-        assert!(check);
-        assert!(!yes);
+        assert_eq!(agent, vec![super::Agent::Codex, super::Agent::Claude]);
     }
 
     #[test]
-    fn agent_update_flags_name_each_agent() {
-        use crate::agents::AgentKind;
-        for (flag, agent) in [
-            ("--claude", AgentKind::Claude),
-            ("--codex", AgentKind::Codex),
-            ("--grok", AgentKind::Grok),
-            ("--omp", AgentKind::Omp),
-            ("--pi", AgentKind::Pi),
-        ] {
-            let cli = parse(&["agent", "update", flag]);
-            let super::Commands::Agent {
-                action: super::AgentAction::Update { agents, .. },
-            } = cli.command
-            else {
-                panic!("expected Agent::Update variant");
-            };
-            assert_eq!(agents.named().collect::<Vec<_>>(), [agent], "{flag}");
-        }
+    fn agent_update_selector_accepts_omp_and_pi() {
+        let cli = parse(&["agent", "update", "--agent", "omp", "--agent", "pi"]);
+        let super::Commands::Agent {
+            action: super::AgentAction::Update { agent, .. },
+        } = cli.command
+        else {
+            panic!("expected Agent::Update variant");
+        };
+        assert_eq!(agent, vec![super::Agent::Omp, super::Agent::Pi]);
     }
 
     #[test]
-    fn agent_update_defaults_are_all_false() {
+    fn agent_update_defaults_to_empty_selector() {
         let cli = parse(&["agent", "update"]);
         let super::Commands::Agent {
-            action:
-                super::AgentAction::Update {
-                    name,
-                    agents,
-                    check,
-                    yes,
-                },
+            action: super::AgentAction::Update { name, agent },
         } = cli.command
         else {
             panic!("expected Agent::Update variant");
         };
         assert!(name.is_none());
-        assert_eq!(agents.named().count(), 0);
-        assert!(!check && !yes);
+        assert!(agent.is_empty());
     }
 
     #[test]
-    fn agent_update_yes_short_flag_parses() {
-        let cli = parse(&["agent", "update", "-y"]);
+    fn agent_status_parses_name_and_selector() {
+        let cli = parse(&["agent", "status", "myvm", "--agent", "grok"]);
         let super::Commands::Agent {
-            action: super::AgentAction::Update { yes, .. },
+            action: super::AgentAction::Status { name, agent },
         } = cli.command
         else {
-            panic!("expected Agent::Update variant");
+            panic!("expected Agent::Status variant");
         };
-        assert!(yes);
+        assert_eq!(
+            name.as_ref().map(super::config::InstanceName::as_str),
+            Some("myvm")
+        );
+        assert_eq!(agent, vec![super::Agent::Grok]);
+    }
+
+    #[test]
+    fn agent_update_rejects_removed_flags() {
+        for flag in ["--claude", "--codex", "--grok", "--check", "--yes", "-y"] {
+            let err = parse_err(&["agent", "update", flag]);
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_commands_reject_unknown_selector() {
+        for action in ["update", "status"] {
+            let err = parse_err(&["agent", action, "--agent", "unknown"]);
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{action}");
+        }
     }
 
     #[test]
@@ -2013,24 +1982,25 @@ token = "test-pat"
     }
 
     #[test]
-    fn ssh_alias_parses_as_shell() {
-        let cli = parse(&["ssh"]);
-        assert!(matches!(cli.command, super::Commands::Shell { .. }));
-    }
-
-    #[test]
-    fn vscode_alias_parses_as_editor() {
-        let cli = parse(&["vscode"]);
-        assert!(matches!(cli.command, super::Commands::Editor { .. }));
+    fn vscode_alias_is_removed() {
+        assert_eq!(
+            parse_err(&["vscode"]).kind(),
+            clap::error::ErrorKind::InvalidSubcommand
+        );
     }
 
     #[test]
     fn editor_kind_values_parse() {
-        let cli = parse(&["editor", "--editor", "zed"]);
-        let super::Commands::Editor { editor, .. } = cli.command else {
-            panic!("expected Editor variant");
-        };
-        assert_eq!(editor, Some(super::workspace::EditorKind::Zed));
+        for (value, kind) in [
+            ("code", super::workspace::EditorKind::Code),
+            ("zed", super::workspace::EditorKind::Zed),
+        ] {
+            let cli = parse(&["editor", "--editor", value]);
+            let super::Commands::Editor { editor, .. } = cli.command else {
+                panic!("expected Editor variant");
+            };
+            assert_eq!(editor, Some(kind));
+        }
     }
 
     #[test]
@@ -2051,19 +2021,6 @@ token = "test-pat"
         };
         assert!(name.is_none());
         assert!(clean);
-    }
-
-    #[test]
-    fn ssh_config_does_not_collide_with_ssh_shell_alias() {
-        // `ssh` is an alias for `shell`; `ssh-config` is its own command.
-        assert!(matches!(
-            parse(&["ssh"]).command,
-            super::Commands::Shell { .. }
-        ));
-        assert!(matches!(
-            parse(&["ssh-config"]).command,
-            super::Commands::SshConfig { .. }
-        ));
     }
 
     #[test]
@@ -2230,28 +2187,31 @@ token = "test-pat"
     }
 
     #[test]
-    fn claude_agents_subcommand_parses() {
-        let cli = parse(&["claude-agents"]);
-        assert!(matches!(cli.command, super::Commands::ClaudeAgents { .. }));
-    }
+    fn claude_agent_view_name_and_trailing_args_parse() {
+        let cli = parse(&["claude", "myvm", "--", "agents", "--cwd", "/workspace"]);
+        let super::Commands::Claude {
+            name, ask, args, ..
+        } = cli.command
+        else {
+            panic!("expected Claude variant");
+        };
+        assert!(!ask);
+        assert_eq!(
+            name.as_ref().map(super::config::InstanceName::as_str),
+            Some("myvm")
+        );
+        assert_eq!(args, vec!["agents", "--cwd", "/workspace"]);
 
-    #[test]
-    fn claude_agents_ca_alias_parses() {
-        let cli = parse(&["ca"]);
-        assert!(matches!(cli.command, super::Commands::ClaudeAgents { .. }));
-    }
-
-    #[test]
-    fn claude_agents_name_and_trailing_args_parse() {
-        let cli = parse(&["ca", "myvm", "--", "--cwd", "/workspace"]);
-        let super::Commands::ClaudeAgents { name, args, .. } = cli.command else {
-            panic!("expected ClaudeAgents variant");
+        let cli = parse(&["claude", "myvm", "--ask", "--", "agents"]);
+        let super::Commands::Claude { name, ask, args } = cli.command else {
+            panic!("expected Claude variant");
         };
         assert_eq!(
             name.as_ref().map(super::config::InstanceName::as_str),
             Some("myvm")
         );
-        assert_eq!(args, vec!["--cwd", "/workspace"]);
+        assert!(ask);
+        assert_eq!(args, vec!["agents"]);
     }
 
     #[test]
@@ -2579,12 +2539,6 @@ token = "test-pat"
     }
 
     #[test]
-    fn ls_alias_parses_as_list() {
-        let cli = parse(&["ls"]);
-        assert!(matches!(cli.command, super::Commands::List { .. }));
-    }
-
-    #[test]
     fn status_json_flag_parses() {
         let cli = parse(&["status", "--json"]);
         let super::Commands::Status { json, .. } = cli.command else {
@@ -2828,6 +2782,20 @@ token = "test-pat"
     }
 
     #[test]
+    fn up_rejects_option_shaped_instance_name() {
+        let err = parse_err(&["up", "--name=--all"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("must not start with '-'"));
+    }
+
+    #[test]
+    fn up_rejects_leading_underscore_instance_name() {
+        let err = parse_err(&["up", "--name", "_worker"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("invalid character '_'"));
+    }
+
+    #[test]
     fn up_new_instance_requires_explicit_name() {
         let err = parse_err(&["up", "--new-instance"]);
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
@@ -2850,6 +2818,32 @@ token = "test-pat"
     }
 
     #[test]
+    fn up_pat_entry_is_validated_and_conflicts_with_no_github() {
+        let cli = parse(&[
+            "up",
+            "--git-repo",
+            "https://github.com/a/b.git",
+            "--pat-entry",
+            "a/b",
+        ]);
+        let super::Commands::Up { pat_entry, .. } = cli.command else {
+            panic!("expected Up")
+        };
+        assert_eq!(
+            pat_entry.as_ref().map(super::github_repo::RepoSlug::as_str),
+            Some("a/b")
+        );
+        assert!(
+            parse_err(&["up", "--pat-entry", "invalid"]).kind()
+                == clap::error::ErrorKind::ValueValidation
+        );
+        assert!(
+            parse_err(&["up", "--pat-entry", "a/b", "--no-github"]).kind()
+                == clap::error::ErrorKind::ArgumentConflict
+        );
+    }
+
+    #[test]
     fn up_git_repo_conflicts_with_local_workspace_sources() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let err = parse_err(&[
@@ -2867,30 +2861,6 @@ token = "test-pat"
             "--mount",
         ]);
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-    }
-
-    #[test]
-    fn quickstart_subcommand_parses_with_defaults() {
-        let cli = parse(&["quickstart"]);
-        let super::Commands::Quickstart { no_workspace } = cli.command else {
-            panic!("expected Quickstart variant");
-        };
-        assert!(!no_workspace);
-    }
-
-    #[test]
-    fn quickstart_no_workspace_flag_parses() {
-        let cli = parse(&["quickstart", "--no-workspace"]);
-        let super::Commands::Quickstart { no_workspace, .. } = cli.command else {
-            panic!("expected Quickstart variant");
-        };
-        assert!(no_workspace);
-    }
-
-    #[test]
-    fn quickstart_rejects_unknown_flag() {
-        let err = parse_err(&["quickstart", "--name", "foo"]);
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]
@@ -2931,10 +2901,6 @@ token = "test-pat"
             ),
             (
                 &["setup", "--dry-run"][..],
-                clap::error::ErrorKind::UnknownArgument,
-            ),
-            (
-                &["quickstart", "--no-devcontainer"][..],
                 clap::error::ErrorKind::UnknownArgument,
             ),
             (

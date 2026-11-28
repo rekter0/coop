@@ -1,7 +1,9 @@
 # pi Integration
 
-coop installs [pi](https://github.com/earendil-works/pi) into every guest
-image and gives you a dedicated `coop pi` launcher. This guide covers the
+coop installs [pi](https://github.com/earendil-works/pi) into guest images
+by default (`coop setup --agent pi` selects it explicitly; see
+[Choose coding agents](images-and-profiles.md#choose-coding-agents)) and gives
+you a dedicated `coop pi` launcher. This guide covers the
 command, the configuration that controls what gets injected into the guest,
 and the bootstrap sequence that runs when a VM starts.
 
@@ -211,8 +213,8 @@ pi checks for new versions at startup but does not install them on its own. To
 update a running VM, run `pi update` inside it, or from the host:
 
 ```bash
-coop agent update --pi
-coop agent update --check   # compare against the latest GitHub release
+coop agent update --agent pi
+coop agent status --agent pi   # compare against the latest GitHub release
 ```
 
 `pi update` reinstalls the package with npm into the guest user's `~/.local`

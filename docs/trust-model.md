@@ -44,7 +44,7 @@ launched it.
 |------|-------|-------|
 | Host user + `config.toml` | Trusted | `config.toml` `cmd:` values run arbitrary `sh -c` on the host (`config.rs:resolve_cmd_value`). The config file is a host code-execution surface; only the owner should write it. |
 | Project files (local or fetched) | **Untrusted** | Opting into project configuration authorizes guest configuration, not host code execution. |
-| coop process (host) | Trusted | Holds/relays secrets, constructs guest commands, runs `iptables`/`firecracker` via `sudo`. |
+| coop process (host) | Trusted | Holds/relays secrets, constructs guest commands, runs privileged host tools via `sudo`. Linux launch requires the pinned root-owned Firecracker/jailer pair and supervises the jailer in a systemd system service. The jailer confines Firecracker to a fresh root and drops it to a distinct unprivileged UID/GID. Coop validates the effective UID/GID, capabilities, seccomp mode, cgroup, and jail root after exec. |
 | The guest VM | **Untrusted** | Agent-controlled. Anything it emits — file contents, paths, archive members, command output — is a taint source once it crosses back to the host. |
 | GitHub API / model endpoints / DNS | External | `api.github.com` (PAT probe, release metadata), the model endpoint, `8.8.8.8`. Reached over the network; authenticated where applicable. |
 
@@ -235,8 +235,10 @@ invariants:
   `ps`/`/proc`. Known exceptions are the macOS `security` and 1Password `op`
   backends, which take the secret on argv because their CLIs offer no stdin
   path; this is documented at the call sites and limited to the store step.
-- **`GITHUB_TOKEN` defaults to Off.** A saved VM PAT assignment is also explicit
-  opt-in; it stores only a validated existing entry key. Invocation-level
+- **`GITHUB_TOKEN` defaults to Off.** PAT mode requires a saved, explicit VM
+  binding containing a validated entry key. Git origin and clone URL are
+  suggestions only. Assignment and destruction share the VM operation lock;
+  credential reads are serialized with sidecar replacement. Invocation-level
   `--no-github` suppresses the assignment before loading it. Active assignments
   reject both managed `GITHUB_TOKEN` and `GH_TOKEN` overrides and fail closed
   on missing references or failed retrieval. It is only forwarded with an explicit
@@ -246,8 +248,10 @@ invariants:
   read). A change that forwards it by default, or makes it persistent where it
   wasn't, is a finding. `up --no-github` / `start --no-github` override the
   strategy to Off and disable the PAT wizard for that invocation. This does
-  not scrub existing guest credentials or block explicit environment entries
-  or one-shot clone authentication; see [GitHub auth](configuration.md#github-auth).
+  not scrub existing guest credentials or block explicit environment entries.
+  Clone uses the same VM credential selection; Off, `--no-github`, and unbound
+  PAT mode have no managed or implicit host-token fallback. See
+  [GitHub auth](configuration.md#github-auth).
 - **Private host storage is enforced.** Managed data/image/instance/state
   directories use `0700`; persisted environment overrides, JSON state, tokens,
   SSH private keys, and VM disks use `0600`. Atomic temporary files are private
@@ -274,7 +278,14 @@ invariants:
   paths rather than inherited descriptors, so its own path resolution remains
   within the trusted host-tool boundary. Lima uses a private child umask, reseals disks after startup, and protects
   its coop directories separately from `data_dir`. See
-  [private host storage](configuration.md#private-host-storage). A host
+  [private host storage](configuration.md#private-host-storage).
+  Lima boot checks requested and saved writable mounts, including Lima's global
+  base, default, and override configuration, against the effective
+  config, coop data/secret state, and Lima control directory. A mount covering
+  one of these host paths is rejected before `limactl start`; a previously
+  exposed state needs host inspection because current path checks cannot prove
+  what a guest changed in the past. A host process that can rewrite source
+  paths concurrently remains in the trusted host-user boundary. A host
   `~/.grok/auth.json` copied into an open-mode guest is `chmod 0600` after
   `scp` (`backend.rs:restrict_guest_grok_auth`). A host omp `agent.db`
   credential store and its `agent.db-wal` journal copied into an open-mode
@@ -407,15 +418,39 @@ invariants:
   bounded `CONNECT <port>` request, validates one bounded `OK <port>` response,
   and then relays bytes. Firecracker starts with `--no-api`, so newly started
   VMs have no API socket. Its process umask makes the base vsock socket mode
-  0666 inside the user-owned mode-0700 instance directory; other users cannot
-  reach it through the directory. This grants the invoking user access to the
-  guest transport, not a Firecracker control API. A process started before
+  0666 inside a fresh jail root beneath a root-owned, per-host-user private
+  directory. Coop grants the invoking host user directory traversal and bind
+  mounts a pinned socket inode at the instance's `vsock.sock` path; other users
+  cannot traverse the private jail ancestor. This grants the invoking user
+  access to the guest transport, not a Firecracker control API. A process started before
   `--no-api` may retain an API socket until stopped. Without a verified PID,
   coop uses a privileged, nonblocking connection probe on the API and base
-  vsock socket entries. Only a refused or missing socket permits cleanup;
-  a live listener, non-socket entry, or uncertain result blocks it. Coop never
-  kills a process found through a socket lookup. Confirmed stale entries are
-  unlinked through the pinned private directory rather than a root shell command.
+  vsock socket entries, checking the instance's pinned mount for new launches.
+  Only a refused or missing socket permits cleanup; a live listener,
+  non-socket entry, or uncertain result blocks it. Coop never kills a process
+  found through a socket lookup. Confirmed stale mounts are unmounted, then
+  runtime entries are unlinked through the pinned private directory;
+  root-owned jail generations are removed only after service process death is
+  confirmed.
+- An absent `firecracker.runtime.json` denotes a legacy instance. After
+  confirming it is stopped and verifying the managed binary pair, coop
+  atomically publishes version 1 with the jailed launcher. The operation does
+  not copy or replace the guest disk; a failed publication blocks startup,
+  and an unknown version never falls back to direct root launch.
+- A newly jailed Firecracker sends its guest-influenced serial output and VMM
+  logs to systemd's journal stream. Coop verifies the unit's journal routing
+  and its 30-second interval and 1000-message configured burst after launch;
+  journald may multiply the effective burst based on available disk space.
+  A guest can put secrets on its serial console. Host users allowed to read the
+  system journal (for example members of `systemd-journal` or `adm`) can read
+  those messages, including messages from other users' VMs. Previously the
+  live VMM log was confined to its owner's private instance directory and
+  stdout was discarded. This wider readership is a confidentiality trade-off
+  that requires explicit confirmation before merge.
+  Coop creates no growing live VMM log file or launcher pipe. `coop logs`
+  uses a trusted `journalctl` executable for the active unit, and stopped
+  cleanup saves at most 16 MiB of recent output for later `coop logs`
+  snapshots. Journal retention follows the host's journald policy.
 - A Firecracker instance's control mode is persisted at creation. `vsock`
   mode never silently retries TCP: readiness, shutdown, shell, file transfer,
   forwarding, and generated SSH configuration all derive the same target from
@@ -525,6 +560,15 @@ invariants:
   Proxy and tunnel startup diagnostics are also bounded, and autonomous tunnel
   setup retains a fixed deadline, preventing a configurable peer from turning
   error capture into unbounded host allocation or pipe backpressure.
+
+  A VM's copied image contract records which agents coop installed. Boot and
+  session preparation resolve credentials and start proxies only for those
+  agents. Proxy teardown checks a recorded process start identity before
+  signaling; Linux also pins the process with pidfd. macOS still has a narrow
+  identity-check-to-signal PID reuse window. A live legacy PID-only record is retained for manual
+  inspection rather than signaling a possibly reused process. A pending model
+  apply blocks agent launch until a successful bootstrap or restart, and a
+  stopped VM cancels the generation before proxy cleanup.
 
 - **The credential proxy is jailed (issue #411, slice 3).** `coop-proxy` holds
   the real credential and terminates connections the untrusted guest

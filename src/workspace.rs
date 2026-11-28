@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -180,65 +181,74 @@ pub(crate) fn default_workspace_path() -> GuestPath {
     GuestPath::absolute(GUEST_WORKSPACE).expect("GUEST_WORKSPACE constant is absolute")
 }
 
-/// Which project-mount policy applies when assembling a start-time mount
-/// set. Only the workspace-collision message differs between rules; every
-/// rule also enforces guest-path uniqueness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkspaceMountRule {
-    /// `coop up --copy`: the project occupies `/workspace` via copy, so an
-    /// extra mount targeting `/workspace` collides.
-    CopyProject,
-    /// `coop up --git-repo`: the clone occupies `/workspace`.
-    GitRepoClone,
-    /// The project is itself mounted at `/workspace` (`coop up --mount`), or
-    /// there is no project mount (`coop quickstart`). `/workspace` is either
-    /// legitimately in use or absent, so only uniqueness applies (a second
-    /// `/workspace` mount is still caught, as a duplicate guest path).
-    ProjectMountedOrNone,
-}
-
 /// A start-time mount set that has passed collection-level validation: no
-/// two mounts target the same guest path, none overlaps the
-/// `[readonly_mount]` guest path, and — per [`WorkspaceMountRule`] — no
-/// extra mount collides with the project's `/workspace`.
-///
-/// [`Self::assemble`] is the single place these invariants are enforced, so
-/// no lifecycle path (`up --copy`, `up --mount`, `up --git-repo`,
-/// `quickstart`) can build a mount set and forget to check it.
+/// two mounts target the same guest path, none overlaps the `[readonly_mount]`
+/// guest path, and no extra mount collides with a copied or cloned project's
+/// `/workspace`.
 #[derive(Debug)]
 pub(crate) struct ValidatedMounts(Vec<Mount>);
 
 impl ValidatedMounts {
-    /// Validate an assembled mount set under `rule`. `mounts` is the final
-    /// set (project mount already inserted for `--mount`, extra mounts
-    /// appended), so the checks see exactly what boot will use. `readonly`
-    /// is the configured `[readonly_mount]`, which every boot adds.
-    pub(crate) fn assemble(
-        rule: WorkspaceMountRule,
-        mounts: Vec<Mount>,
+    /// Extra mounts for a project copied into `/workspace`. `readonly` is
+    /// the configured `[readonly_mount]`, which every boot adds.
+    pub(crate) fn copied_project(
+        extra_mounts: Vec<Mount>,
         readonly: Option<&ReadonlyMount>,
     ) -> Result<Self> {
-        let collision_message = match rule {
-            WorkspaceMountRule::CopyProject => Some(
-                "`coop up --copy` already uses /workspace for the project. \
-                 Give --extra-mount an explicit non-/workspace guest path, or use \
-                 `coop up --mount` to mount the project itself.",
-            ),
-            WorkspaceMountRule::GitRepoClone => Some(
-                "`coop up --git-repo` clones into /workspace. \
-                 Give --extra-mount an explicit non-/workspace guest path.",
-            ),
-            WorkspaceMountRule::ProjectMountedOrNone => None,
-        };
-        if let Some(message) = collision_message {
-            let workspace_path = default_workspace_path().to_string();
-            if mounts
-                .iter()
-                .any(|mount| mount.guest_path.to_string() == workspace_path)
-            {
-                bail!("{message}");
-            }
+        Self::with_reserved_workspace(
+            extra_mounts,
+            readonly,
+            "`coop up --copy` already uses /workspace for the project. \
+             Give --extra-mount an explicit non-/workspace guest path, or use \
+             `coop up --mount` to mount the project itself.",
+        )
+    }
+
+    /// Extra mounts for a repository cloned into `/workspace`.
+    pub(crate) fn git_repo_clone(
+        extra_mounts: Vec<Mount>,
+        readonly: Option<&ReadonlyMount>,
+    ) -> Result<Self> {
+        Self::with_reserved_workspace(
+            extra_mounts,
+            readonly,
+            "`coop up --git-repo` clones into /workspace. \
+             Give --extra-mount an explicit non-/workspace guest path.",
+        )
+    }
+
+    /// Include the project mount at `/workspace` before validating extras.
+    pub(crate) fn mounted_project(
+        project_dir: &Path,
+        mut extra_mounts: Vec<Mount>,
+        readonly: Option<&ReadonlyMount>,
+    ) -> Result<Self> {
+        extra_mounts.insert(
+            0,
+            Mount {
+                host_path: project_dir.to_path_buf(),
+                guest_path: default_workspace_path(),
+            },
+        );
+        Self::unique(extra_mounts, readonly)
+    }
+
+    fn with_reserved_workspace(
+        extra_mounts: Vec<Mount>,
+        readonly: Option<&ReadonlyMount>,
+        message: &str,
+    ) -> Result<Self> {
+        let workspace_path = default_workspace_path();
+        if extra_mounts
+            .iter()
+            .any(|mount| mount.guest_path == workspace_path)
+        {
+            bail!("{message}");
         }
+        Self::unique(extra_mounts, readonly)
+    }
+
+    fn unique(mounts: Vec<Mount>, readonly: Option<&ReadonlyMount>) -> Result<Self> {
         if let Some(readonly) = readonly
             && let Some(mount) = mounts
                 .iter()
@@ -384,7 +394,9 @@ pub fn sync_mount_contents(
             RemoteCommand::new()
                 .literal("sudo mkdir -p ")
                 .arg(guest)
-                .literal(" && sudo chown ubuntu:ubuntu ")
+                .literal(" && sudo chown -- ")
+                .arg(format!("{}:", target.user()))
+                .literal(" ")
                 .arg(guest),
         )?;
 
@@ -398,7 +410,7 @@ pub fn sync_mount_contents(
 /// Persist mount metadata to `workspace.json`.
 ///
 /// Records the first mount's host path as the canonical workspace so
-/// that `push`/`pull` and PAT slug detection (`detect_instance_repo`)
+/// that `push`/`pull` and an unverified Git-origin suggestion
 /// work on follow-up commands. Used by `sync_mounts` after a Firecracker
 /// rsync, and directly on Lima where mounts are live (no sync step).
 pub fn record_mount_state(inst: &Instance, mounts: &[crate::config::Mount]) -> Result<()> {
@@ -579,6 +591,15 @@ fn rsync_base_args(target: &SshTarget, exclude_git: bool) -> Result<Vec<String>>
     Ok(args)
 }
 
+fn rsync_local_operand(path: &Path) -> Result<OsString> {
+    // A colon before the first slash selects a remote rsync endpoint.
+    let absolute = std::path::absolute(path)
+        .with_context(|| format!("Failed to resolve local rsync path {}", path.display()))?;
+    let mut operand = absolute.into_os_string();
+    operand.push("/");
+    Ok(operand)
+}
+
 pub(crate) fn rsync_push(
     target: &SshTarget,
     source: &Path,
@@ -616,11 +637,11 @@ fn rsync_to_guest(
     if matches!(mode, SyncMode::Mirror) {
         args.push("--delete".to_string());
     }
-    args.push(format!("{}/", source.display()));
-    args.push(format!("{}:{guest_path}/", target.addr()));
-
     let status = command
-        .args(&args)
+        .args(args)
+        .arg("--")
+        .arg(rsync_local_operand(source)?)
+        .arg(format!("{}:{guest_path}/", target.addr()))
         .status()
         .context("Failed to run rsync")?;
 
@@ -689,18 +710,21 @@ fn rsync_pull(
     operation: &PullOperation,
 ) -> Result<PullTransfer> {
     require_guest_rsync(target)?;
-    let mut args = rsync_pull_args(target)?;
-    args.push(format!("{}:{guest_path}/", target.addr()));
+    let args = rsync_pull_args(target)?;
     // A compromised guest controls the remote rsync sender. Stage its file
     // list away from the destination, then apply the Git-metadata exclusion
     // again with the trusted host rsync during installation.
     let mut staging = operation.staging()?;
-    args.push(format!("{}/", staging.path()?.display()));
 
     let mut transfer = PullTransfer::Complete;
     let result = (|| {
         let mut command = locked_rsync_command(target, &args, operation)?;
-        let status = command.status().context("Failed to run rsync")?;
+        let status = command
+            .arg("--")
+            .arg(format!("{}:{guest_path}/", target.addr()))
+            .arg(rsync_local_operand(staging.path()?)?)
+            .status()
+            .context("Failed to run rsync")?;
 
         // A partial transfer still installs what arrived. The guest gains
         // nothing by forcing one: it already chooses everything a complete
@@ -724,7 +748,7 @@ fn rsync_pull_args(target: &SshTarget) -> Result<Vec<String>> {
 
 fn locked_rsync_command(
     target: &SshTarget,
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     operation: &PullOperation,
 ) -> Result<Command> {
     let mut command = target.rsync_command()?;
@@ -739,7 +763,7 @@ fn install_staged_pull(
     dest: &Path,
     operation: &PullOperation,
 ) -> Result<()> {
-    let args = install_staged_pull_args(source, dest);
+    let args = install_staged_pull_args(source, dest)?;
     let mut command = locked_rsync_command(target, &args, operation)?;
     let status = command.status().context("Failed to install staged pull")?;
 
@@ -749,13 +773,14 @@ fn install_staged_pull(
     Ok(())
 }
 
-fn install_staged_pull_args(source: &Path, dest: &Path) -> Vec<String> {
-    vec![
-        "-a".to_string(),
-        format!("--exclude={GIT_EXCLUDE}"),
-        format!("{}/", source.display()),
-        format!("{}/", dest.display()),
-    ]
+fn install_staged_pull_args(source: &Path, dest: &Path) -> Result<Vec<OsString>> {
+    Ok(vec![
+        "-a".into(),
+        format!("--exclude={GIT_EXCLUDE}").into(),
+        "--".into(),
+        rsync_local_operand(source)?,
+        rsync_local_operand(dest)?,
+    ])
 }
 
 // ── Helpers ───────────────────────────────────────────────────
@@ -1002,6 +1027,7 @@ fn check_guest_dirty(target: &SshTarget, guest_path: &GuestPath) -> Result<()> {
 
     let output = target
         .ssh_command()?
+        .arg("--")
         .arg(target.addr())
         .arg(check_cmd.into_string())
         .output()
@@ -1597,9 +1623,10 @@ mod tests {
             let copied = read_args();
             assert!(!copied.iter().any(|arg| arg == "--delete"));
             assert_eq!(
-                &copied[..copied.len() - 2],
+                &copied[..copied.len() - 3],
                 rsync_base_args(&target, exclude_git).unwrap()
             );
+            assert_eq!(copied[copied.len() - 3], "--");
             rsync_push(&target, &source, &default_workspace_path(), exclude_git).unwrap();
             let mirrored = read_args();
             assert!(mirrored.iter().any(|arg| arg == "--delete"));
@@ -1947,63 +1974,118 @@ mod tests {
     }
 
     #[test]
+    fn rsync_local_operands_keep_special_relative_names_local() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let cwd = std::env::current_dir().unwrap();
+        for name in [
+            OsStr::new("-workspace"),
+            OsStr::new("host:workspace"),
+            OsStr::new("workspace with spaces"),
+            OsStr::from_bytes(b"workspace-\xff"),
+        ] {
+            let operand = rsync_local_operand(Path::new(name)).unwrap();
+            assert_eq!(operand, cwd.join(name).join("").into_os_string());
+        }
+        assert_eq!(
+            rsync_local_operand(Path::new("/already/absolute")).unwrap(),
+            "/already/absolute/"
+        );
+        assert_eq!(
+            rsync_local_operand(Path::new("/already/link/../workspace")).unwrap(),
+            "/already/link/../workspace/"
+        );
+        assert!(rsync_local_operand(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn staged_pull_operands_follow_rsync_option_terminator() {
+        let args = install_staged_pull_args(Path::new("-source"), Path::new("host:dest")).unwrap();
+        let boundary = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(args.len() - boundary, 3);
+        assert!(args[..boundary].iter().any(|arg| arg == "-a"));
+        assert!(
+            args[..boundary]
+                .iter()
+                .any(|arg| arg == "--exclude=.[gG][iI][tT]")
+        );
+        assert_eq!(
+            args[boundary + 1],
+            rsync_local_operand(Path::new("-source")).unwrap()
+        );
+        assert_eq!(
+            args[boundary + 2],
+            rsync_local_operand(Path::new("host:dest")).unwrap()
+        );
+        assert!(install_staged_pull_args(Path::new(""), Path::new("dest")).is_err());
+        assert!(install_staged_pull_args(Path::new("source"), Path::new("")).is_err());
+    }
+
+    #[test]
     fn git_repo_rejects_extra_mount_at_workspace() {
         let tmp = crate::test_support::private_tempdir().expect("tempdir");
         let data = tmp.path().join("data");
         std::fs::create_dir(&data).expect("data");
         let mounts = vec![Mount::parse(data.to_str().unwrap()).expect("mount")];
 
-        let err = ValidatedMounts::assemble(WorkspaceMountRule::GitRepoClone, mounts, None)
+        let err = ValidatedMounts::git_repo_clone(mounts, None)
             .expect_err("expected /workspace collision");
         assert!(format!("{err}").contains("/workspace"));
     }
 
     #[test]
-    fn project_mounted_rule_allows_workspace_mount() {
+    fn mounted_project_includes_workspace_mount() {
         let tmp = crate::test_support::private_tempdir().expect("tempdir");
         let data = tmp.path().join("proj");
         std::fs::create_dir(&data).expect("data");
-        // A project legitimately mounted at /workspace (coop up --mount) is
-        // fine; the ProjectMountedOrNone rule skips the collision check.
-        let mounts = vec![Mount::parse(data.to_str().unwrap()).expect("mount")];
-        let validated = ValidatedMounts::assemble(
-            WorkspaceMountRule::ProjectMountedOrNone,
-            mounts.clone(),
-            None,
-        )
-        .expect("workspace mount allowed under ProjectMountedOrNone");
-        assert_eq!(validated.into_vec().len(), 1);
+        let mounts = ValidatedMounts::mounted_project(&data, Vec::new(), None)
+            .expect("project mount is valid")
+            .into_vec();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].host_path, data);
+        assert_eq!(mounts[0].guest_path, default_workspace_path());
     }
 
     #[test]
-    fn assemble_rejects_duplicate_guest_paths_under_every_rule() {
+    fn mounted_project_rejects_extra_workspace_mount() {
+        let tmp = crate::test_support::private_tempdir().expect("tempdir");
+        let project = tmp.path().join("proj");
+        let extra = tmp.path().join("extra");
+        std::fs::create_dir(&project).expect("project");
+        std::fs::create_dir(&extra).expect("extra");
+        let mounts = vec![Mount::parse(extra.to_str().unwrap()).expect("extra mount")];
+        let err = ValidatedMounts::mounted_project(&project, mounts, None)
+            .expect_err("duplicate workspace mount");
+        assert!(format!("{err}").contains("Duplicate mount guest path"));
+    }
+
+    #[test]
+    fn constructors_reject_duplicate_guest_paths() {
         let tmp = crate::test_support::private_tempdir().expect("tempdir");
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
         std::fs::create_dir(&a).expect("a");
         std::fs::create_dir(&b).expect("b");
         // Two distinct hosts, same guest path — a duplicate the uniqueness
-        // check must catch regardless of the workspace rule (this is the
-        // invariant quickstart previously skipped).
+        // check must catch regardless of the workspace rule.
         let dup = || {
             vec![
                 Mount::parse(&format!("{}:/data", a.to_str().unwrap())).expect("a"),
                 Mount::parse(&format!("{}:/data", b.to_str().unwrap())).expect("b"),
             ]
         };
-        for rule in [
-            WorkspaceMountRule::CopyProject,
-            WorkspaceMountRule::GitRepoClone,
-            WorkspaceMountRule::ProjectMountedOrNone,
+        for result in [
+            ValidatedMounts::copied_project(dup(), None),
+            ValidatedMounts::git_repo_clone(dup(), None),
+            ValidatedMounts::mounted_project(&a, dup(), None),
         ] {
-            let err =
-                ValidatedMounts::assemble(rule, dup(), None).expect_err("duplicate guest path");
+            let err = result.expect_err("duplicate guest path");
             assert!(format!("{err}").contains("Duplicate mount guest path"));
         }
     }
 
     #[test]
-    fn assemble_rejects_mounts_overlapping_the_readonly_mount() {
+    fn mount_sets_reject_mounts_overlapping_the_readonly_mount() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let readonly = ReadonlyMount {
             host_path: crate::config::ConfigPath::new(tmp.path()),
@@ -2012,13 +2094,17 @@ mod tests {
         let host = tmp.path().to_str().unwrap();
         for guest in ["/docs", "/docs/extra", "/"] {
             let mounts = vec![Mount::parse(&format!("{host}:{guest}")).expect("mount")];
-            let err =
-                ValidatedMounts::assemble(WorkspaceMountRule::CopyProject, mounts, Some(&readonly))
-                    .expect_err("overlapping guest path");
-            assert!(format!("{err}").contains("[readonly_mount]"), "{err}");
+            for result in [
+                ValidatedMounts::copied_project(mounts.clone(), Some(&readonly)),
+                ValidatedMounts::git_repo_clone(mounts.clone(), Some(&readonly)),
+                ValidatedMounts::mounted_project(tmp.path(), mounts, Some(&readonly)),
+            ] {
+                let err = result.expect_err("overlapping guest path");
+                assert!(format!("{err}").contains("[readonly_mount]"), "{err}");
+            }
         }
         let mounts = vec![Mount::parse(&format!("{host}:/docs2")).expect("mount")];
-        ValidatedMounts::assemble(WorkspaceMountRule::CopyProject, mounts, Some(&readonly))
+        ValidatedMounts::copied_project(mounts, Some(&readonly))
             .expect("sibling guest path is allowed");
     }
 
@@ -2697,7 +2783,8 @@ Host coop-other\n\
         assert!(!rsync_args.iter().any(|arg| arg == "--filter=+ /.git/***"));
 
         let staged_args =
-            install_staged_pull_args(Path::new("/pull-staging"), Path::new("/host/workspace"));
+            install_staged_pull_args(Path::new("/pull-staging"), Path::new("/host/workspace"))
+                .unwrap();
         assert!(
             staged_args
                 .iter()

@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_os = "macos"))]
 use crate::cmd::Cmd;
+#[cfg(target_os = "linux")]
+use crate::firecracker_install::require_managed_path;
 use crate::guest_env_state::EnvVarName;
 use crate::naming::validate_safe_chars;
 use crate::paths::GuestPath;
@@ -930,6 +932,10 @@ impl NetworkHostToolsConfig {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CoopConfig {
+    /// Effective CLI config path, retained for Lima mount preflight. This is
+    /// invocation state and must never be written into the config file.
+    #[serde(skip)]
+    pub(crate) loaded_from: Option<PathBuf>,
     /// Invocation-only opt-out; never persisted.
     #[serde(skip)]
     pub github_disabled: bool,
@@ -1353,7 +1359,7 @@ pub struct PatConfig {
     /// [`RepoSlug`](crate::github_repo::RepoSlug).
     #[serde(default, rename = "pat")]
     pub entries: std::collections::BTreeMap<crate::github_repo::RepoSlug, PatEntry>,
-    /// Repos for which the VM startup auto-prompt is suppressed.
+    /// Legacy per-repo suppression of VM PAT binding prompts.
     #[serde(default)]
     pub skip: Vec<crate::github_repo::RepoSlug>,
 }
@@ -1769,10 +1775,9 @@ pub struct ClaudeConfig {
 /// `[setup]` section: controls one-time UX behaviour at VM startup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetupConfig {
-    /// Whether VM startup prompts the user to set up a fine-grained PAT
-    /// when the resolved repo has no entry. Set to `false` to suppress
-    /// globally. The per-repo `skip` list under `[github]` suppresses
-    /// individual repos.
+    /// Whether VM startup prompts for a PAT binding when a repository
+    /// suggestion is available. Set to `false` to suppress globally.
+    /// Legacy `[github].skip` entries suppress matching suggestions.
     #[serde(default = "default_prompt_for_pat")]
     pub prompt_for_pat: bool,
 }
@@ -2133,7 +2138,10 @@ impl<'de> Deserialize<'de> for LocalModel {
 /// Permissive local servers (Ollama, LM Studio, vLLM) ignore the value.
 pub const LOCAL_MODEL_AUTH_FALLBACK: &str = "coop-local";
 
-const MAX_INSTANCE_NAME_LEN: usize = 64;
+// Firecracker prefixes `coop-` to the guest hostname and keeps it within
+// 63 bytes. Lima uses the same prefix and allows up to 76 bytes.
+const MAX_INSTANCE_NAME_LEN: usize = 58;
+const MAX_DERIVED_INSTANCE_NAME_LEN: usize = MAX_INSTANCE_NAME_LEN - 3;
 
 fn validate_instance_name(name: &str) -> Result<()> {
     if name.is_empty() {
@@ -2147,11 +2155,11 @@ fn validate_instance_name(name: &str) -> Result<()> {
     }
     if let Some(c) = name
         .chars()
-        .find(|c| !matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_'))
+        .find(|c| !matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-'))
     {
         let mut msg = format!(
             "Instance name contains invalid character '{c}' \
-             (allowed: a-z, A-Z, 0-9, '-', '_')"
+             (allowed: a-z, A-Z, 0-9, '-')"
         );
         if looks_like_path(name) {
             msg.push_str(
@@ -2160,6 +2168,15 @@ fn validate_instance_name(name: &str) -> Result<()> {
             );
         }
         bail!(msg);
+    }
+    if name.starts_with('-') {
+        bail!("Instance name must not start with '-'");
+    }
+    if name.ends_with('-') {
+        bail!("Instance name must not end with '-'");
+    }
+    if name.contains("--") {
+        bail!("Instance name must not contain adjacent '-' characters");
     }
     Ok(())
 }
@@ -2172,8 +2189,8 @@ fn looks_like_path(name: &str) -> bool {
 }
 
 /// Validated instance name. Construction guarantees the name matches
-/// `[a-zA-Z0-9_-]{1,64}`, so downstream code (path construction,
-/// shell commands, SSH config blocks) can use it without re-checking.
+/// `[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*` with at most 58 bytes, so downstream code
+/// (path construction, shell commands, SSH config blocks) need not re-check it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InstanceName(String);
 
@@ -2317,25 +2334,28 @@ fn lock_dir(dir: &Path) -> Result<File> {
 
 /// Sanitize a directory basename for use as an instance name.
 ///
-/// Replaces characters outside `[a-zA-Z0-9_-]` with `-`.
-/// Returns `"workspace"` if the result would be empty.
-/// Truncates to 60 characters to leave room for collision suffixes.
+/// Replaces non-alphanumeric runs with one `-` and removes leading and trailing
+/// separators. Returns `"workspace"` if the result would be empty.
+/// Truncates to 55 characters to leave room for collision suffixes.
 fn sanitize_basename(name: &str) -> String {
-    let sanitized: String = name
-        .chars()
-        .map(|c| {
-            if matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() {
-        return "workspace".to_string();
+    sanitize_instance_basename(name).unwrap_or_else(|| "workspace".to_string())
+}
+
+/// Derive a portable name from a workspace or repository basename.
+/// `None` lets callers choose their own fallback when no alphanumeric remains.
+pub(crate) fn sanitize_instance_basename(name: &str) -> Option<String> {
+    let mut sanitized = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            sanitized.push(c);
+        } else if !sanitized.is_empty() && !sanitized.ends_with('-') {
+            sanitized.push('-');
+        }
     }
-    let max = 60.min(sanitized.len());
-    sanitized[..max].to_string()
+    let sanitized = sanitized.trim_end_matches('-');
+    let max = MAX_DERIVED_INSTANCE_NAME_LEN.min(sanitized.len());
+    let sanitized = sanitized[..max].trim_end_matches('-');
+    (!sanitized.is_empty()).then(|| sanitized.to_string())
 }
 
 /// Find a unique instance name by appending `-2`, `-3`, etc. on collision.
@@ -2350,6 +2370,15 @@ fn unique_instance_name(base: &str, instances: &[Instance]) -> Result<InstanceNa
         }
     }
     bail!("Could not find unique instance name for '{base}'")
+}
+
+/// How the name for a newly allocated instance is chosen.
+#[derive(Clone, Copy)]
+pub(crate) enum AllocationName<'a> {
+    Explicit(&'a InstanceName),
+    Workspace(&'a Path),
+    Generated(&'a InstanceName),
+    Index,
 }
 
 /// Expand a leading `~` in each marketplace entry that is a path.
@@ -2416,6 +2445,7 @@ impl CoopConfig {
             Self::default()
         };
         cfg.expand_user_paths();
+        cfg.loaded_from = Some(path.to_path_buf());
         Ok(cfg)
     }
 
@@ -2444,7 +2474,7 @@ impl CoopConfig {
 
     /// Fail fast on config errors and surface warnings via `tracing::warn`.
     ///
-    /// Lifecycle commands (`up`/`setup`/`start`/`quickstart`) call this at
+    /// Lifecycle commands (`up`/`setup`/`start`) call this at
     /// the handler boundary so a broken config aborts before any expensive
     /// work (image build, PAT prompt, VM boot). It is *not* the gate: the
     /// authoritative environmental check runs at the boot choke point
@@ -2463,12 +2493,47 @@ impl CoopConfig {
         Ok(())
     }
 
+    pub(crate) fn validate_and_warn_for_agents(
+        &self,
+        agents: &crate::agents::AgentSet,
+    ) -> Result<()> {
+        for warning in self.validate_for_agents(agents)? {
+            tracing::warn!("{warning}");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_host_only_and_warn(&self) -> Result<()> {
+        for warning in self.validate_with_target(None)? {
+            tracing::warn!("{warning}");
+        }
+        Ok(())
+    }
+
     /// Validate config values, returning all problems found.
     ///
     /// Checks numeric bounds, IP/CIDR parsing, and path accessibility.
     /// Returns `Ok(warnings)` where warnings are non-fatal observations,
     /// or `Err` with all fatal validation errors joined.
     pub fn validate(&self) -> Result<Vec<String>> {
+        self.validate_for_agents(&crate::agents::AgentSet::default())
+    }
+
+    pub(crate) fn validate_for_agents(
+        &self,
+        agents: &crate::agents::AgentSet,
+    ) -> Result<Vec<String>> {
+        self.validate_with_target(Some(agents))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "host and selected-agent environmental checks share one error aggregation"
+    )]
+    fn validate_with_target(
+        &self,
+        agents: Option<&crate::agents::AgentSet>,
+    ) -> Result<Vec<String>> {
         let mut errors: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
 
@@ -2524,6 +2589,9 @@ impl CoopConfig {
 
         #[cfg(target_os = "linux")]
         {
+            if let Err(error) = require_managed_path(&self.firecracker_bin) {
+                errors.push(error.to_string());
+            }
             let policy =
                 crate::host_tool::TrustedToolPolicy::new("/", std::iter::empty::<PathBuf>(), 0);
             for (name, path) in self.network.host_tools.configured() {
@@ -2550,36 +2618,53 @@ impl CoopConfig {
             }
         }
 
-        for (agent, config_dir) in [
-            ("claude", &self.claude.config_dir),
-            ("codex", &self.codex.config_dir),
-            ("grok", &self.grok.config_dir),
-            ("omp", &self.omp.config_dir),
-            ("pi", &self.pi.config_dir),
-        ] {
-            if let ConfigDir::Custom(path) = config_dir
+        let selected = |agent| agents.is_some_and(|set| set.contains(agent));
+        for agent in crate::agents::AgentId::ALL {
+            let config_dir = match agent {
+                crate::agents::AgentId::Claude => &self.claude.config_dir,
+                crate::agents::AgentId::Codex => &self.codex.config_dir,
+                crate::agents::AgentId::Grok => &self.grok.config_dir,
+                crate::agents::AgentId::Omp => &self.omp.config_dir,
+                crate::agents::AgentId::Pi => &self.pi.config_dir,
+            };
+            if selected(agent)
+                && let ConfigDir::Custom(path) = config_dir
                 && !path.is_dir()
             {
                 errors.push(format!(
-                    "{agent}.config_dir '{}' does not exist or is not a directory",
+                    "{}.config_dir '{}' does not exist or is not a directory",
+                    agent.name(),
                     path.display()
                 ));
             }
         }
 
         check_readonly_mount(self.readonly_mount.as_ref(), &mut errors);
-        check_proxy_auth(&self.proxy, self.codex.auth, &mut errors);
 
-        check_local_marketplaces(
-            "claude.marketplaces",
-            &self.claude.marketplaces,
-            &mut errors,
-        );
-        check_local_marketplaces("codex.marketplaces", &self.codex.marketplaces, &mut errors);
-        check_local_marketplaces("grok.marketplaces", &self.grok.marketplaces, &mut errors);
-        check_local_marketplaces("omp.marketplaces", &self.omp.marketplaces, &mut errors);
-        check_pi_package_sources(&self.pi.packages, &mut errors);
-        check_pi_mcp_transports(&self.pi.mcp_servers, &mut errors);
+        if selected(crate::agents::AgentId::Codex) {
+            check_proxy_auth(&self.proxy, self.codex.auth, &mut errors);
+        }
+
+        if selected(crate::agents::AgentId::Claude) {
+            check_local_marketplaces(
+                "claude.marketplaces",
+                &self.claude.marketplaces,
+                &mut errors,
+            );
+        }
+        if selected(crate::agents::AgentId::Codex) {
+            check_local_marketplaces("codex.marketplaces", &self.codex.marketplaces, &mut errors);
+        }
+        if selected(crate::agents::AgentId::Grok) {
+            check_local_marketplaces("grok.marketplaces", &self.grok.marketplaces, &mut errors);
+        }
+        if selected(crate::agents::AgentId::Omp) {
+            check_local_marketplaces("omp.marketplaces", &self.omp.marketplaces, &mut errors);
+        }
+        if selected(crate::agents::AgentId::Pi) {
+            check_pi_package_sources(&self.pi.packages, &mut errors);
+            check_pi_mcp_transports(&self.pi.mcp_servers, &mut errors);
+        }
 
         // `[claude.local_model]` / `[codex.local_model]` invariants
         // (http(s) scheme, present host, non-empty model) are enforced by
@@ -2799,6 +2884,20 @@ impl CoopConfig {
         image: &ImageName,
         workspace_path: Option<&Path>,
     ) -> Result<Instance> {
+        let name = match (name, workspace_path) {
+            (Some(name), _) => AllocationName::Explicit(name),
+            (None, Some(path)) => AllocationName::Workspace(path),
+            (None, None) => AllocationName::Index,
+        };
+        self.allocate_for_provisioning(name, image)
+            .map(|(inst, _lock)| inst)
+    }
+
+    pub(crate) fn allocate_for_provisioning(
+        &self,
+        name: AllocationName<'_>,
+        image: &ImageName,
+    ) -> Result<(Instance, crate::fs_util::FileLock)> {
         let _lock = lock_dir(&self.instances_dir())?;
 
         // A directory with unreadable metadata may own any index. Keep it
@@ -2836,18 +2935,20 @@ impl CoopConfig {
                 .context("All 253 instance slots are in use")?,
         };
 
-        let name = if let Some(n) = name {
-            n.clone()
-        } else if let Some(ws) = workspace_path {
-            let basename = ws
-                .file_name()
-                .unwrap_or(OsStr::new("workspace"))
-                .to_string_lossy();
-            let base = sanitize_basename(&basename);
-            unique_instance_name(&base, &instances)?
-        } else {
-            let s = index.to_string();
-            InstanceName::new(&s).context("BUG: InstanceIndex produced invalid name")?
+        let name = match name {
+            AllocationName::Explicit(name) => name.clone(),
+            AllocationName::Workspace(path) => {
+                let basename = path
+                    .file_name()
+                    .unwrap_or(OsStr::new("workspace"))
+                    .to_string_lossy();
+                unique_instance_name(&sanitize_basename(&basename), &instances)?
+            }
+            AllocationName::Generated(base) => unique_instance_name(base.as_str(), &instances)?,
+            AllocationName::Index => {
+                let s = index.to_string();
+                InstanceName::new(&s).context("BUG: InstanceIndex produced invalid name")?
+            }
         };
 
         let dir = self.instances_dir().join(name.as_str());
@@ -2870,8 +2971,11 @@ impl CoopConfig {
             image: image.clone(),
             firecracker_control,
         };
+        // Reserve provisioning before the name becomes visible. A stale or
+        // busy lock must not leave a VM registration that needs teardown.
+        let provisioning = crate::creation_hooks::try_lock_new_instance(&instance)?;
         instance.save()?;
-        Ok(instance)
+        Ok((instance, provisioning))
     }
 
     fn format_instance_list_or_none(&self) -> String {
@@ -2889,6 +2993,7 @@ impl CoopConfig {
 impl Default for CoopConfig {
     fn default() -> Self {
         Self {
+            loaded_from: None,
             data_dir: default_data_dir(),
             vm: VmConfig::default(),
             network: NetworkConfig::default(),
@@ -3087,6 +3192,9 @@ struct InstanceMeta {
     index: InstanceIndex,
     #[serde(default = "default_image_name")]
     image: ImageName,
+    /// The source image contract copied with this instance's disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    template_config: Option<crate::setup::TemplateConfig>,
     #[serde(default = "legacy_firecracker_control_mode")]
     firecracker_control: FirecrackerControlMode,
 }
@@ -3189,11 +3297,34 @@ impl Instance {
         self.dir.join("instance.json")
     }
 
-    fn save(&self) -> Result<()> {
+    pub(crate) fn save(&self) -> Result<()> {
+        let previous = match self.load_meta() {
+            Ok(meta) => Some(meta),
+            Err(error)
+                if error
+                    .root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(error) => return Err(error).context("Cannot preserve existing instance contract"),
+        };
+        let template_config = previous
+            .filter(|meta| meta.image == self.image)
+            .and_then(|meta| meta.template_config);
+        self.save_with_template(template_config)
+    }
+
+    fn save_with_template(
+        &self,
+        template_config: Option<crate::setup::TemplateConfig>,
+    ) -> Result<()> {
         let meta = InstanceMeta {
             name: self.name.clone(),
             index: self.index,
             image: self.image.clone(),
+            template_config,
             firecracker_control: self.firecracker_control,
         };
         let json =
@@ -3203,11 +3334,57 @@ impl Instance {
         Ok(())
     }
 
+    fn load_meta(&self) -> Result<InstanceMeta> {
+        let directory = crate::fs_util::PrivateDir::open_existing(&self.dir)?;
+        let content = directory.read_to_string(OsStr::new("instance.json"))?;
+        serde_json::from_str(&content).context("Failed to parse instance.json")
+    }
+
+    pub(crate) fn source_template(&self, cfg: &CoopConfig) -> Result<crate::setup::TemplateConfig> {
+        if let Some(template) = self.load_meta()?.template_config {
+            return Ok(template);
+        }
+        let mut template = crate::setup::TemplateConfig::load_for(cfg, &self.image)?;
+        // Legacy instances predate selection and contain every agent,
+        // even when their source image has since been rebuilt with a subset.
+        template.agents = crate::agents::AgentSet::default();
+        Ok(template)
+    }
+
+    pub(crate) fn source_guest_user(&self, cfg: &CoopConfig) -> Result<crate::guest::GuestUser> {
+        Ok(self.load_meta()?.template_config.map_or_else(
+            || crate::backend::persisted_guest_user(cfg, &self.image),
+            |template| template.guest_user,
+        ))
+    }
+
+    /// Legacy instances predate selective images and always contain all agents.
+    pub(crate) fn agents(&self) -> Result<crate::agents::AgentSet> {
+        Ok(self
+            .load_meta()?
+            .template_config
+            .map_or_else(crate::agents::AgentSet::default, |template| template.agents))
+    }
+
+    pub(crate) fn set_source_template(&self, template: crate::setup::TemplateConfig) -> Result<()> {
+        self.save_with_template(Some(template))
+    }
+
+    pub(crate) fn set_image_with_template(
+        &mut self,
+        image: ImageName,
+        template: crate::setup::TemplateConfig,
+    ) -> Result<()> {
+        self.image = image;
+        self.save_with_template(Some(template))
+    }
+
     /// Update the recorded origin image and persist `instance.json`.
     ///
     /// Used by `coop restore`: after the disk is replaced with image
     /// `image`'s template, the instance's lineage (and the guest-user
     /// lookup that keys off it) must track the restored image.
+    #[cfg(test)]
     pub(crate) fn set_image(&mut self, image: ImageName) -> Result<()> {
         self.image = image;
         self.save()
@@ -3307,6 +3484,17 @@ impl Instance {
     /// confirmed absence from a failed liveness or identity check.
     #[mutants::skip] // /proc and kill(2) wrapper; Linux process tests cover its effects
     pub fn probe_running(&self) -> Result<bool> {
+        #[cfg(not(target_os = "macos"))]
+        match crate::firecracker_service::probe(self)? {
+            crate::firecracker_service::ServiceProbe::Active(service) => {
+                if !crate::firecracker_service::contains_pid(&service)? {
+                    bail!("Firecracker service PID is outside its systemd cgroup");
+                }
+                return Ok(true);
+            }
+            crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
+            crate::firecracker_service::ServiceProbe::None => {}
+        }
         let pid_path = self.pid_file_path();
         let pid_str = match fs::read_to_string(&pid_path) {
             Ok(value) => value,
@@ -3365,6 +3553,16 @@ impl Instance {
     /// or an orphaned Firecracker socket as a confirmed exit.
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn probe_liveness(&self) -> Result<bool> {
+        match crate::firecracker_service::probe(self)? {
+            crate::firecracker_service::ServiceProbe::Active(service) => {
+                if !crate::firecracker_service::contains_pid(&service)? {
+                    bail!("Firecracker service PID is outside its systemd cgroup");
+                }
+                return Ok(true);
+            }
+            crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
+            crate::firecracker_service::ServiceProbe::None => {}
+        }
         let pid_path = self.pid_file_path();
         let pid = match fs::read_to_string(&pid_path) {
             Ok(value) => Some(
@@ -3426,7 +3624,18 @@ impl Instance {
                 )
             },
         )?;
-        ensure_firecracker_socket_stopped(&self.vsock_path(), "base vsock")?;
+        let vsock_path = self.vsock_path();
+        let staged_placeholder = match fs::symlink_metadata(&vsock_path) {
+            Ok(metadata) if metadata.file_type().is_file() && metadata.len() == 0 => {
+                crate::firecracker_jail::has_jailed_log_link(self)?
+            }
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("Cannot inspect vsock socket path"),
+        };
+        if !staged_placeholder {
+            ensure_firecracker_socket_stopped(&vsock_path, "base vsock")?;
+        }
         if pid.is_some()
             && let Err(error) = fs::remove_file(&pid_path)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -3440,8 +3649,8 @@ impl Instance {
     }
 }
 
-/// Identify the VMM by its instance-specific launch argument, not its binary
-/// name: `firecracker_bin` may point to a custom-named executable.
+/// Identify the VMM by its instance-specific launch argument. A stale process
+/// may predate the managed-binary requirement and use another executable name.
 /// `/proc/<pid>/cmdline` is NUL-delimited and paths need not be UTF-8, so compare
 /// raw argument bytes and reject ambiguous duplicate `--config-file` flags.
 fn firecracker_cmdline_matches_instance(cmdline: &[u8], config_path: &Path) -> bool {
@@ -3642,7 +3851,7 @@ fn default_ssh_port() -> NonZeroU16 {
 }
 
 fn default_firecracker_bin() -> ConfigPath {
-    ConfigPath::new(default_data_dir().join("firecracker"))
+    ConfigPath::new(crate::firecracker_install::firecracker_path())
 }
 
 /// Bounded no-panic proofs (Kani), gated so normal `cargo build`/`test`/
@@ -3769,6 +3978,50 @@ mod tests {
             data_dir: ConfigPath::new(tmp.path()),
             ..CoopConfig::default()
         }
+    }
+
+    #[test]
+    fn legacy_instance_commit_source_retains_all_agents_after_image_rebuild() {
+        use crate::agents::{AgentId, AgentSet};
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let image = ImageName::new("source").unwrap();
+        crate::fs_util::private_dir(&cfg.image_dir(&image)).unwrap();
+        let mut template: crate::setup::TemplateConfig =
+            serde_json::from_value(serde_json::json!({
+                "version": crate::setup::TEMPLATE_VERSION,
+                "created": "2026-01-01T00:00:00Z",
+                "install_script_hash": crate::sha256_hash::Sha256Hash::of("fixture"),
+                "profiles": [],
+                "extra_packages": [],
+                "post_install_hash": null,
+            }))
+            .unwrap();
+        template.agents = AgentSet::new(vec![AgentId::Codex]).unwrap();
+        template.save_for(&cfg, &image).unwrap();
+
+        let inst = Instance {
+            name: InstanceName::new("legacy").unwrap(),
+            index: InstanceIndex::new(0).unwrap(),
+            dir: root.path().join("legacy"),
+            image,
+            firecracker_control: FirecrackerControlMode::LegacyTcp,
+        };
+        crate::fs_util::private_dir(&inst.dir).unwrap();
+        inst.save().unwrap();
+        assert_eq!(inst.agents().unwrap(), AgentSet::default());
+        assert_eq!(
+            inst.source_template(&cfg).unwrap().agents,
+            AgentSet::default()
+        );
+
+        inst.set_source_template(template.clone()).unwrap();
+        assert_eq!(inst.agents().unwrap(), template.agents);
+        assert_eq!(inst.source_template(&cfg).unwrap().agents, template.agents);
     }
 
     #[test]
@@ -4468,6 +4721,62 @@ mod tests {
         assert!(err.to_string().contains("already exists"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn allocate_for_provisioning_does_not_publish_when_lock_cannot_open() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = test_config(&tmp);
+        let name = iname("lock-failure");
+        crate::fs_util::private_dir(&cfg.instances_dir()).unwrap();
+        let lock_path = cfg
+            .instances_dir()
+            .join(format!("..{name}.provisioning.operation.lock"));
+        std::os::unix::fs::symlink(cfg.instances_dir(), lock_path).unwrap();
+
+        let Err(error) =
+            cfg.allocate_for_provisioning(AllocationName::Explicit(&name), &default_img())
+        else {
+            panic!("invalid provisioning lock unexpectedly allowed allocation");
+        };
+
+        assert!(
+            format!("{error:#}").contains("Failed to open operation lock"),
+            "{error:#}"
+        );
+        assert!(!cfg.instances_dir().join(name.as_str()).exists());
+    }
+
+    #[test]
+    fn allocate_for_provisioning_rejects_held_name_without_blocking_other_names() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = test_config(&tmp);
+        let busy_name = iname("busy");
+        let (busy, _provisioning) = cfg
+            .allocate_for_provisioning(AllocationName::Explicit(&busy_name), &default_img())
+            .unwrap();
+        fs::remove_dir_all(&busy.dir).unwrap();
+
+        let started = std::time::Instant::now();
+        let Err(error) =
+            cfg.allocate_for_provisioning(AllocationName::Explicit(&busy_name), &default_img())
+        else {
+            panic!("held provisioning lock unexpectedly allowed allocation");
+        };
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "held provisioning lock did not reject immediately"
+        );
+        assert!(error.to_string().contains("Timed out waiting"), "{error:#}");
+        assert!(!busy.dir.exists());
+
+        let other_name = iname("other");
+        let (other, _other_provisioning) = cfg
+            .allocate_for_provisioning(AllocationName::Explicit(&other_name), &default_img())
+            .unwrap();
+        assert!(other.dir.is_dir());
+    }
+
     #[test]
     fn instance_directory_probe_classifies_every_result() {
         let name = iname("probe");
@@ -4542,8 +4851,27 @@ mod tests {
 
     #[test]
     fn validate_name_accepts_valid() {
-        for name in ["foo", "my-project", "test_vm", "Dev-Box_01", "a", "A"] {
+        for name in ["foo", "my-project", "test-vm", "Dev-Box-01", "a", "A", "0"] {
             validate_instance_name(name).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_name_rejects_leading_hyphen() {
+        for name in ["--all", "-vm", "-"] {
+            let err = InstanceName::new(name).unwrap_err().to_string();
+            assert!(err.contains("must not start with '-'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn validate_name_rejects_nonportable_separators() {
+        for name in ["_vm", "test_vm", "_", "vm-_one", "vm_-one"] {
+            let err = InstanceName::new(name).unwrap_err().to_string();
+            assert!(err.contains("invalid character '_'"), "{err}");
+        }
+        for name in ["vm-", "vm--one"] {
+            assert!(InstanceName::new(name).is_err(), "accepted {name:?}");
         }
     }
 
@@ -4607,14 +4935,14 @@ mod tests {
 
     #[test]
     fn validate_name_rejects_too_long() {
-        let long = "a".repeat(65);
+        let long = "a".repeat(59);
         let err = validate_instance_name(&long).unwrap_err();
         assert!(err.to_string().contains("too long"));
     }
 
     #[test]
     fn validate_name_accepts_max_length() {
-        let max = "a".repeat(64);
+        let max = "a".repeat(58);
         validate_instance_name(&max).unwrap();
     }
 
@@ -5546,8 +5874,9 @@ skip = ["not-a-slug"]
 
     #[test]
     fn instance_name_rejects_invalid_on_deserialize() {
-        let json = r#""../evil""#;
-        assert!(serde_json::from_str::<InstanceName>(json).is_err());
+        for json in [r#""../evil""#, r#""--all""#, r#""test_vm""#] {
+            assert!(serde_json::from_str::<InstanceName>(json).is_err());
+        }
     }
 
     #[test]
@@ -6179,7 +6508,7 @@ rsync = "/run/current-system/sw/bin/rsync"
         assert_eq!(default_kernel_path(), ConfigPath::new(data.join("vmlinux")));
         assert_eq!(
             default_firecracker_bin(),
-            ConfigPath::new(data.join("firecracker"))
+            ConfigPath::new(crate::firecracker_install::firecracker_path())
         );
     }
 
@@ -6403,6 +6732,23 @@ rsync = "/run/current-system/sw/bin/rsync"
     }
 
     #[test]
+    fn target_validation_ignores_uninstalled_agent_paths() {
+        let mut cfg = CoopConfig::default();
+        cfg.claude.marketplaces = vec!["/nonexistent/claude-plugins".into()];
+        cfg.grok.marketplaces = vec!["/nonexistent/grok-plugins".into()];
+        let codex = crate::agents::AgentSet::new(vec![crate::agents::AgentId::Codex]).unwrap();
+        assert!(cfg.validate_for_agents(&codex).is_ok());
+        assert!(cfg.validate().is_err());
+        cfg.codex.marketplaces = vec!["/nonexistent/codex-plugins".into()];
+        assert!(
+            cfg.validate_for_agents(&codex)
+                .unwrap_err()
+                .to_string()
+                .contains("codex.marketplaces")
+        );
+    }
+
+    #[test]
     fn load_expands_tilde_in_codex_marketplaces() {
         let tmp = crate::test_support::private_tempdir().unwrap();
         let path = tmp.path().join("config.toml");
@@ -6451,9 +6797,8 @@ rsync = "/run/current-system/sw/bin/rsync"
     // from `cargo mutants -f src/config.rs`. Do not loosen the
     // assertions without re-running mutants first.
 
-    /// Build a `CoopConfig` with all path fields rooted in `data_dir`
-    /// so existence checks are deterministic. By default both
-    /// `kernel_path` and `firecracker_bin` point at non-existent files.
+    /// Build a `CoopConfig` with a non-existent kernel path and the default
+    /// managed Firecracker path.
     fn validate_fixture(data_dir: &Path) -> CoopConfig {
         CoopConfig {
             data_dir: ConfigPath::new(data_dir),
@@ -6461,7 +6806,7 @@ rsync = "/run/current-system/sw/bin/rsync"
                 kernel_path: ConfigPath::new(data_dir.join("nonexistent-kernel")),
                 ..VmConfig::default()
             },
-            firecracker_bin: ConfigPath::new(data_dir.join("nonexistent-firecracker")),
+            firecracker_bin: default_firecracker_bin(),
             ..CoopConfig::default()
         }
     }
@@ -6566,6 +6911,9 @@ rsync = "/run/current-system/sw/bin/rsync"
         let data_dir = tmp.path().join("data");
         fs::create_dir(&data_dir).unwrap();
         let cfg = validate_fixture(&data_dir);
+        if cfg.firecracker_bin.exists() {
+            return;
+        }
         let warnings = cfg.validate().unwrap();
         assert!(
             warnings
@@ -6575,12 +6923,10 @@ rsync = "/run/current-system/sw/bin/rsync"
         );
     }
 
-    // Pins `&&` between firecracker existence and the linux cfg: on
-    // Linux when firecracker IS present, no warning must fire.
-    // Mutation to `||` would always warn on Linux.
+    // An existing custom path must fail static validation before setup or up.
     #[test]
     #[cfg(target_os = "linux")]
-    fn validate_no_firecracker_warning_when_present_on_linux() {
+    fn validate_rejects_custom_firecracker_path_on_linux() {
         let tmp = crate::test_support::private_tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         fs::create_dir(&data_dir).unwrap();
@@ -6589,11 +6935,8 @@ rsync = "/run/current-system/sw/bin/rsync"
 
         let mut cfg = validate_fixture(&data_dir);
         cfg.firecracker_bin = ConfigPath::new(firecracker);
-        let warnings = cfg.validate().unwrap();
-        assert!(
-            !warnings.iter().any(|w| w.contains("firecracker_bin")),
-            "unexpected firecracker_bin warning, got {warnings:?}"
-        );
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("Custom firecracker_bin"), "{error}");
     }
 
     // Pins the linux gate on non-linux hosts: a missing firecracker
@@ -7622,20 +7965,34 @@ rsync = "/run/current-system/sw/bin/rsync"
     }
 
     #[test]
-    fn sanitize_basename_all_invalid_returns_dashes() {
-        assert_eq!(sanitize_basename("..."), "---");
+    fn sanitize_basename_all_invalid_returns_workspace() {
+        assert_eq!(sanitize_basename("..."), "workspace");
+    }
+
+    #[test]
+    fn sanitize_basename_removes_leading_hyphens() {
+        assert_eq!(sanitize_basename(".hidden-project"), "hidden-project");
+        assert_eq!(sanitize_basename("--_project"), "project");
+        assert_eq!(sanitize_basename("_project"), "project");
     }
 
     #[test]
     fn sanitize_basename_truncates_long_names() {
         let long = "a".repeat(100);
         let result = sanitize_basename(&long);
-        assert_eq!(result.len(), 60);
+        assert_eq!(result.len(), 55);
     }
 
     #[test]
-    fn sanitize_basename_preserves_hyphens_and_underscores() {
-        assert_eq!(sanitize_basename("my-project_v2"), "my-project_v2");
+    fn sanitize_basename_collapses_and_trims_separators() {
+        assert_eq!(sanitize_basename("my--project_v2-"), "my-project-v2");
+        assert_eq!(sanitize_basename("my-_project"), "my-project");
+        assert_eq!(sanitize_basename("my_-project"), "my-project");
+        assert_eq!(sanitize_basename("a".repeat(54).as_str()), "a".repeat(54));
+        assert_eq!(
+            sanitize_basename(&format!("{}-end", "a".repeat(54))),
+            "a".repeat(54)
+        );
     }
 
     #[test]

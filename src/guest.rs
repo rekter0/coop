@@ -6,7 +6,6 @@ use std::fmt;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::agents::AgentKind;
 use crate::config::CustomProfile;
 use crate::paths::GuestPath;
 
@@ -172,7 +171,7 @@ impl From<GuestUser> for String {
 }
 
 /// Binaries that must exist in the guest image after provisioning: Docker,
-/// `gh`, and each agent's [`AgentKind::required_binaries`].
+/// `gh`, and each agent's [`AgentId::required_binaries`](crate::agents::AgentId::required_binaries).
 /// Absolute paths are checked directly; bare names are looked up via
 /// `command -v` (i.e. must be in the default system PATH).
 /// Codex's native installer owns package validation; coop checks the public
@@ -182,17 +181,25 @@ impl From<GuestUser> for String {
 /// build shell commands or inspect the chroot get path semantics for
 /// free (and the `/usr/bin/docker`/`/usr/bin/gh` entries can't be
 /// mistaken for host paths).
+#[cfg(test)]
 pub fn required_guest_binaries(user: &GuestUser) -> Vec<GuestPath> {
-    let mut binaries = vec![
+    required_guest_binaries_for_agents(user, &crate::agents::AgentSet::default())
+}
+
+pub fn required_guest_binaries_for_agents(
+    user: &GuestUser,
+    agents: &crate::agents::AgentSet,
+) -> Vec<GuestPath> {
+    let mut paths = vec![
         GuestPath::new("/usr/bin/docker"),
         GuestPath::new("/usr/bin/gh"),
     ];
-    binaries.extend(
-        AgentKind::ALL
-            .into_iter()
+    paths.extend(
+        agents
+            .iter()
             .flat_map(|agent| agent.required_binaries(user)),
     );
-    binaries
+    paths
 }
 
 /// Verify that every required guest binary is present, bailing with a
@@ -204,19 +211,36 @@ pub fn required_guest_binaries(user: &GuestUser) -> Vec<GuestPath> {
 /// `source_label` names what produced the image ("install script" vs
 /// "provision script"). `diagnostics` supplies trailing detail, such as a
 /// build-log tail, and is evaluated only when something is missing.
-#[expect(
-    clippy::print_stderr,
-    reason = "verification progress is interactive CLI — stderr is user communication"
-)]
+#[cfg(test)]
 pub fn verify_required_binaries(
     guest_user: &GuestUser,
     source_label: &str,
     probe: impl Fn(&GuestPath) -> Result<bool>,
     diagnostics: impl FnOnce() -> String,
 ) -> Result<()> {
+    verify_required_binaries_for_agents(
+        guest_user,
+        &crate::agents::AgentSet::default(),
+        source_label,
+        probe,
+        diagnostics,
+    )
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "verification progress is interactive CLI — stderr is user communication"
+)]
+pub fn verify_required_binaries_for_agents(
+    guest_user: &GuestUser,
+    agents: &crate::agents::AgentSet,
+    source_label: &str,
+    probe: impl Fn(&GuestPath) -> Result<bool>,
+    diagnostics: impl FnOnce() -> String,
+) -> Result<()> {
     eprintln!("  Verifying installed binaries...");
     let mut missing = Vec::new();
-    for path in required_guest_binaries(guest_user) {
+    for path in required_guest_binaries_for_agents(guest_user, agents) {
         if !probe(&path)? {
             missing.push(path.to_string());
         }
@@ -244,17 +268,13 @@ pub const SCRIPT_GROK: &str = include_str!("../scripts/guest/grok.sh");
 pub const SCRIPT_OMP: &str = include_str!("../scripts/guest/omp.sh");
 pub const SCRIPT_PI: &str = include_str!("../scripts/guest/pi.sh");
 
-/// Packages installed into every golden image.
+/// Candidate base packages for golden images.
 ///
 /// `dbus-user-session`, `gnome-keyring`, and `libsecret-tools` back the
 /// Secret Service that `codex-account` needs under `[codex] auth =
-/// "chatgpt"`. They are unconditional rather than gated on that config field
-/// on purpose: the golden image is built once by `coop setup` and reused
-/// across configs, so gating them would let a later `auth = "chatgpt"` edit
-/// meet an image that cannot serve it — a silent skew that surfaces only at
-/// `coop codex` time. The cost is the same for everyone (see
-/// `docs/images-and-profiles.md`); the wrapper stays a no-op passthrough
-/// unless the guest Codex config actually asks for the keyring.
+/// "chatgpt"`. Images containing Codex include them regardless of that
+/// config field because the image can be reused after an auth-mode change.
+/// [`base_packages_for_agents`] removes them when Codex is absent.
 pub const BASE_PACKAGES: &[&str] = &[
     "openssh-server",
     "dbus-user-session",
@@ -300,6 +320,21 @@ pub const BASE_PACKAGES: &[&str] = &[
     "zstd",
     "xz-utils",
 ];
+
+pub fn base_packages_for_agents(agents: &crate::agents::AgentSet) -> Vec<&'static str> {
+    use crate::agents::AgentId;
+    BASE_PACKAGES
+        .iter()
+        .copied()
+        .filter(|package| {
+            agents.contains(AgentId::Codex)
+                || !matches!(
+                    *package,
+                    "dbus-user-session" | "gnome-keyring" | "libsecret-tools"
+                )
+        })
+        .collect()
+}
 
 pub const GH_PACKAGES: &[&str] = &["gh"];
 
@@ -912,6 +947,24 @@ mod tests {
                 "guest image should verify {tool} for Codex account auth",
             );
         }
+    }
+
+    #[test]
+    fn codex_only_build_plan_keeps_account_support_and_omits_other_binaries() {
+        let agents = crate::agents::AgentSet::new(vec![crate::agents::AgentId::Codex]).unwrap();
+        let binaries = required_guest_binaries_for_agents(&GuestUser::default(), &agents);
+        let paths: Vec<String> = binaries.iter().map(ToString::to_string).collect();
+        assert!(paths.contains(&"/usr/local/bin/codex-account".to_string()));
+        assert!(paths.contains(&"/usr/bin/secret-tool".to_string()));
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.ends_with("/claude") || p.ends_with("/grok"))
+        );
+        let packages = base_packages_for_agents(&agents);
+        assert!(packages.contains(&"gnome-keyring"));
+        let claude = crate::agents::AgentSet::new(vec![crate::agents::AgentId::Claude]).unwrap();
+        assert!(!base_packages_for_agents(&claude).contains(&"gnome-keyring"));
     }
 
     #[test]

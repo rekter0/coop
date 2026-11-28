@@ -6,7 +6,8 @@ set -euo pipefail
 # Runs every check that gates a release from one machine, mirroring the CI
 # jobs (fmt, clippy, test, deny, the lightweight integration scripts) so a
 # doomed tag is never pushed, and adds the checks CI does not perform:
-#   - Cargo.toml / Cargo.lock / CHANGELOG / git-tag version agreement
+#   - committed Cargo.lock resolution and Cargo.toml / Cargo.lock /
+#     CHANGELOG / git-tag version agreement
 #   - release builds of all three target binaries (CI builds only the native
 #     target; a cross-compile break otherwise first surfaces on the tag, which
 #     burns the version under immutable releases)
@@ -103,6 +104,10 @@ check_worktree() {
   return "$dirty"
 }
 
+check_lockfile() {
+  cargo metadata --locked --format-version 1 >/dev/null
+}
+
 check_versions() {
   local v tag lockv package
   v="$(cargo_toml_version)"
@@ -194,7 +199,12 @@ run_mutants() {
   lasttag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
   if [[ -n "$lasttag" ]]; then
     printf 'Mutating src/*.rs lines changed since %s\n' "$lasttag"
-    cargo mutants --in-diff <(git diff "$lasttag" -- 'src/*.rs') -- --lib
+    (
+      diff_file="$(mktemp)" || exit 1
+      trap 'rm -f -- "$diff_file"' EXIT
+      git diff "refs/tags/$lasttag" -- 'src/*.rs' >"$diff_file" || exit 1
+      cargo mutants --in-diff "$diff_file" -- --lib
+    )
   else
     printf 'No prior tag found; mutating the logic-dense modules\n'
     cargo mutants \
@@ -387,6 +397,13 @@ prompt_for_remote() {
 # ── Run ──────────────────────────────────────────────────────────
 
 step "Working tree clean" check_worktree
+section "Cargo.lock consistency"
+if check_lockfile; then
+  printf 'PASS: Cargo.lock consistency\n'
+else
+  printf 'FAIL: Cargo.lock consistency — refresh and commit Cargo.lock before preflight.\n'
+  exit 1
+fi
 step "Version consistency" check_versions
 step "Format (cargo fmt --check)" cargo fmt -- --check
 step "Clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings

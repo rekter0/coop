@@ -19,11 +19,14 @@ coop/
 ├── src/
 │   ├── main.rs             # thin binary shim → coop::run()
 │   ├── lib.rs              # clap CLI definition + central command dispatcher
-│   ├── agents.rs           # AgentKind: the guest agents and their shared facts
+│   ├── agents.rs           # AgentId/AgentSet: the guest agents, their shared facts, image selection
 │   ├── backend.rs          # VmBackend trait, PlatformBackend alias, shared guest ops
 │   ├── vm.rs               # Firecracker process management (typestate machine)
 │   ├── lima.rs             # macOS/Lima backend implementation
 │   ├── setup.rs            # Firecracker host setup + golden-image builder
+│   ├── firecracker_install.rs # pinned, root-owned Firecracker/jailer pair
+│   ├── firecracker_jail.rs # per-instance VMM identity and jail resources
+│   ├── firecracker_service.rs # systemd VMM service identity and lifecycle
 │   ├── setup_tool.rs       # Firecracker setup-tool roles and launch policy
 │   ├── network.rs          # Firecracker TAP/bridge/NAT networking
 │   ├── config.rs           # config model + loading (the type-safe core)
@@ -76,7 +79,7 @@ and `cargo test` select only the root `coop` package.
 
 The central abstraction is the `backend::VmBackend` trait — every VM operation
 (`setup`, `create_and_start`, `start_existing`, `stop`, `destroy_instance`,
-`resize_disk`, `commit_disk`, `status`, `stream_logs`, `ssh_target`, …) goes
+`resize_disk`, `commit_disk`, `status_named`, `stream_logs`, `ssh_target`, …) goes
 through it. Two implementations exist:
 
 - `FirecrackerBackend` — `#[cfg(not(target_os = "macos"))]`; delegates to
@@ -148,8 +151,8 @@ shared SSH consumer continues through the same vsock target.
 An instance operation lock is held from the stopped-state probe through disk
 resize, commit, or restore. Start, stop, and destroy acquire the same bounded
 lock. Its file is a sibling of the instance directory, so directory removal
-does not replace the lock inode. Allocation releases its directory lock before
-any instance operation lock is acquired.
+does not replace the lock inode. Allocation reserves the new name’s provisioning lock without waiting before
+publishing the instance. It releases its directory lock before boot.
 
 ## Command dispatch
 
@@ -170,8 +173,8 @@ any instance operation lock is acquired.
    (`list`/`status`/`logs`) skip it.
 
 The `commands/` submodules own the domains: `lifecycle.rs` (up/start/shell/
-exec/stop/destroy/status/list/resize/commit/restore), `quickstart.rs`,
-`profiles.rs` (+ images), `agent.rs` (`coop agent update`),
+exec/stop/destroy/status/list/resize/commit/restore),
+`profiles.rs` (+ images), `agent.rs` (`coop agent update` / `status`),
 `model.rs` (`coop model`), `proxy.rs` (`coop proxy`), `github.rs`,
 `admin.rs` (init/validate/uninstall), and `json.rs` (machine-readable `--json` output types). `commands/mod.rs`
 re-exports the dispatch surface and holds cross-domain helpers
@@ -179,14 +182,16 @@ re-exports the dispatch surface and holds cross-domain helpers
 
 ## Guest agents
 
-`agents::AgentKind` lists the coding agents baked into every image. It owns
-the facts shared code needs about each one: display name, guest binary,
-installer scripts, required binaries, forwarded env-var names, and
-marketplace/plugin lists. Code that does something per agent — image
-provisioning, the required-binary check, plugin baking and the first-boot
-delta, `bootstrap_agents`, env forwarding, `coop <agent>` launch, and
-`coop agent update` — iterates `AgentKind::ALL` and matches exhaustively, so a
-new variant fails to compile everywhere it needs a decision. Behavior unique
+`agents::AgentId` lists the coding agents coop can bake into an image, and
+`agents::AgentSet` is the nonempty set an image (and every VM copied from it)
+records. `AgentId` owns the facts shared code needs about each agent: display
+name, guest binary, installer scripts, required binaries, forwarded env-var
+names, and marketplace/plugin lists. Code that does something per agent —
+image provisioning, the required-binary check, plugin baking and the
+first-boot delta, `bootstrap_agents`, env forwarding, `coop <agent>` launch,
+and `coop agent update` — iterates the recorded `AgentSet` (or
+`AgentId::ALL`) and matches exhaustively, so a new variant fails to compile
+everywhere it needs a decision. Behavior unique
 to one agent (proxy and local-model routing, Codex account auth, config
 merges) stays in that agent's bootstrap. `TemplateConfig` keeps separate
 on-disk fields per agent (a marketplace/plugin pair; pi records only

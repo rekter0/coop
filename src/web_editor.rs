@@ -295,6 +295,7 @@ fn check_project(target: &SshTarget, project: &GuestPath) -> Result<()> {
     let remote = RemoteCommand::new().literal("test -d ").arg(project);
     let mut probe = target.ssh_command()?;
     probe
+        .arg("--")
         .arg(target.addr())
         .arg(remote.into_string())
         .stdout(Stdio::null())
@@ -438,7 +439,9 @@ fn serve_session(
             Err(error) => return Err(error.into()),
         }
         if heartbeat.elapsed() >= Duration::from_secs(2) && lease_error.is_none() {
-            if let Err(error) = input.write_all(b"alive\n") {
+            // A live SSH child does not prove the host owner is responsive.
+            // The guest consumes one byte per lease renewal without line framing.
+            if let Err(error) = input.write_all(b"a") {
                 // A remote failure may close stdin just after our stdout poll.
                 // Give its already-written status the same bounded drain window.
                 lease_error = Some(error);
@@ -506,6 +509,7 @@ fn ssh_launch(
     command
         .args(["-T", "-o", "ExitOnForwardFailure=yes", "-L"])
         .arg(format!("127.0.0.1:{port}:{guest_socket}"))
+        .arg("--")
         .arg(target.addr())
         .arg(remote);
     Ok(command)

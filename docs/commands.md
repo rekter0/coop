@@ -50,12 +50,24 @@ URL. That leaves the project with two matching instances, so later `coop up`
 runs report the ambiguity instead of choosing one — address the instances by
 name (`coop start <name>`, `coop shell <name>`) from then on.
 
+`up` uses the selected directory without a confirmation prompt. Check your
+current directory before running bare `coop up`; use a project directory rather
+than your home directory or `/`.
+
 By default, `up` copies/syncs the project into `/workspace`. Pass `--mount`
 to use the mount transport for the project at `/workspace` instead. On
 macOS/Lima this is a live virtiofs mount; on Linux/Firecracker it is a
 one-time sync. `--copy` is accepted as an explicit spelling of the default.
+On Lima, a writable project or extra mount is refused if it contains the
+effective config file, coop data and secret state, or Lima control state.
+The check also applies to saved mounts on later starts. Narrow the mount or
+relocate the protected host state before retrying; inspect state and rotate
+credentials if a previous live mount already exposed it.
 Use `--git-repo <url>` instead of `DIR` to clone a remote repository into
-`/workspace` inside the guest.
+`/workspace` inside the guest. URLs containing credential userinfo, query strings,
+fragments, or control characters are rejected before VM creation (the usual
+`ssh://git@...` form remains accepted); use a VM
+PAT binding or an explicit `auto`/`env` mode for credentials.
 
 | Flag | Description |
 |------|-------------|
@@ -71,10 +83,11 @@ Use `--git-repo <url>` instead of `DIR` to clone a remote repository into
 | `--disk <GiB>` | Instance disk size when creating a new instance |
 | `--no-agents` | Skip injecting Claude Code, Codex, Grok Build, omp, and pi credentials/config into the VM |
 | `--no-github` | Use `github = "off"` for this invocation and suppress the PAT setup prompt. See [scope and limitations](configuration.md#github-auth). |
+| `--pat-entry owner/name` | On a newly created VM, bind this existing PAT entry before first boot and any `--git-repo` clone. Requires `github.mode = "pat"`; useful for headless private clones. |
 | `--image <name>` | Named image to use when creating a new instance (default: `default`) |
 | `--profile <list>` | Build or reuse a profile-derived image when creating a new instance, named from the sorted profiles (for example `node-python`) |
 | `--exclude-git` | Skip `.git/` when copying/syncing local directories; does not strip `.git` from a `--git-repo` clone |
-| `--no-prompt` | Suppress the interactive prompt to set up a scoped GitHub PAT when one is missing for the resolved repo |
+| `--no-prompt` | Suppress the interactive VM PAT binding prompt; an existing binding remains active. |
 | `--forward-port <spec>` | Forward a guest port to the host (`GUEST[:HOST]`, repeatable) |
 | `--post-start <cmd>` | Shell command to run inside the guest after boot and workspace/mount provisioning |
 | `--env KEY=VALUE` | Literal env var to set in the guest (repeatable) |
@@ -101,6 +114,21 @@ recreate it with different creation options. Runtime startup options such as
 restarts an instance; if the matching instance is already running, stop it
 first so those options can take effect.
 
+For an empty guest workspace without copying a project, create a dedicated
+empty host directory and use it as the `up` project directory:
+
+```
+mkdir -p ~/coop-scratch-1
+coop up ~/coop-scratch-1 --name scratch-1
+coop codex scratch-1
+```
+
+`up` records the directory as the instance's project identity and copies its
+contents into `/workspace`; it does not create a VM with no project association.
+Use a new empty directory and name for each separate scratch VM. Reusing the
+same directory makes `up` reconnect to or restart its existing VM. Avoid
+pointing `up` at your home directory or `/` merely to create a scratch VM.
+
 Devcontainer files are ordinary workspace data; coop does not discover,
 translate, or execute them. Use coop profiles, `--env`, `--forward-port`,
 mounts, and `--post-start` explicitly. On first boot, `--post-start` runs after
@@ -117,47 +145,6 @@ disk settings, and old mounts. This is especially important on macOS, where a
 mount already recorded in a Lima VM remains a live writable host share when
 that VM restarts. Reprovisioning replaces the guest disk but does not remove
 the Lima VM's persisted mount configuration.
-
-### `quickstart`
-
-One-shot entry point: ensure the default image exists, bring up an instance for
-the current directory, and launch Claude Code inside it. Runs `setup`, `up`, and
-`claude` in sequence, short-circuiting any step that is already done.
-
-```
-coop quickstart [FLAGS]
-```
-
-`quickstart` uses the current directory as the project identity and copies it
-into `/workspace` when creating a new instance, as `coop up` does by default.
-`--no-workspace` skips that copy and project matching. After ensuring the
-default image exists, quickstart takes one of three branches:
-
-- **A running instance exists.** coop resumes any pending creation hook, then
-  connects and launches Claude Code without restarting or recreating the VM.
-- **A stopped instance exists.** coop restarts it (reusing the instance's own
-  image, not necessarily `default`) and launches Claude Code.
-- **No instance exists.** coop creates one for the workspace, then launches
-  Claude Code.
-
-Quickstart checks for the `default` image before looking up an existing VM. If
-the image is missing, it builds it even when the project already has a running
-instance. Setup runs non-interactively (no confirmation prompts).
-
-| Flag | Description |
-|------|-------------|
-| `--no-workspace` | Skip copying the current directory into the VM and skip project matching; quickstart creates a fresh instance. |
-
-```
-coop quickstart
-coop quickstart --no-workspace
-```
-
-`quickstart` takes no instance name or per-instance tuning flags. For control
-over profiles, mounts, image, resources, or named instances, use `coop setup`
-and `coop up` directly. When run from your `$HOME` or `/`, coop prompts before
-using that directory as a workspace (or fails in a non-TTY); pass
-`--no-workspace` to skip the copy.
 
 ### `init`
 
@@ -183,6 +170,7 @@ coop setup [FLAGS]
 | `--vcpus <N>` | Number of vCPUs (overrides config) |
 | `--mem <MiB>` | Memory in MiB (overrides config) |
 | `--rebuild` | Force rebuild of template rootfs |
+| `--agent <agent>` | Install `claude`, `codex`, `grok`, `omp`, or `pi` in the image (repeatable). New images default to all five; an existing image keeps its recorded set when omitted. Changing the set requires `--rebuild`. |
 | `--profile <list>` | Comma-separated install profiles: `python`, `node`, `c`, `fuzz`, `rust`, `go` |
 | `--extra-packages <list>` | Comma-separated extra apt packages to install (Linux/Firecracker only; Lima refuses this option) |
 | `--post-install <path>` | Path to a post-install script to run in the chroot (Linux/Firecracker only; Lima refuses this option) |
@@ -213,6 +201,9 @@ coop start [NAME] [FLAGS]
 create or reconnect to a project environment. Without `NAME`, `start` restarts
 the only stopped instance if exactly one exists; with multiple stopped
 instances, pass the instance name.
+On Linux, the first start after upgrading a stopped legacy Firecracker instance
+records the jailed launch version without replacing its disk. An unsupported
+runtime version blocks startup and retains the disk for inspection.
 
 | Flag | Description |
 |------|-------------|
@@ -221,7 +212,7 @@ instances, pass the instance name.
 | `--no-agents` | Skip injecting Claude Code, Codex, Grok Build, omp, and pi credentials/config into the VM |
 | `--no-github` | Use `github = "off"` for this invocation and suppress the PAT setup prompt. See [scope and limitations](configuration.md#github-auth). |
 | `--forward-port <spec>` | Forward a guest port to the host (`GUEST[:HOST]`, repeatable). Lives for the lifetime of the VM; torn down on `coop stop`. |
-| `--no-prompt` | Suppress the interactive prompt to set up a scoped GitHub PAT when one is missing for the resolved repo (see [`coop github setup-pat`](#github)). |
+| `--no-prompt` | Suppress the interactive VM PAT binding prompt; an existing binding remains active. |
 | `--post-start <cmd>` | Shell command to run inside the guest after boot. Overrides the `post_start` field in `config.toml`. Failure is logged but does not fail the start. |
 | `--env KEY=VALUE` | Literal env var to set in the guest (repeatable). Overrides `guest_env` config entries and any forwarded values with the same name. |
 
@@ -278,35 +269,19 @@ coop claude [NAME] [FLAGS] [ARGS...]
 | `--ask` | Prompt for permissions instead of skipping them |
 | `ARGS...` | Extra arguments passed through to `claude` |
 
+When passing `ARGS...`, specify `NAME` before `--`.
+
 ```
 coop claude
 coop claude my-project --ask
 coop claude my-project -- --model sonnet
+coop claude my-project -- agents
 ```
 
-### `claude-agents`
-
-Open the Claude Code agent view (`claude agents`) inside the VM. Claude Code's background agents are managed by its own daemon, so closing the terminal does not stop in-flight sessions; reconnect with `coop claude-agents` to see them again.
-
-If the remote TUI stops responding, type Enter, then `~.` to disconnect the SSH session. coop forces OpenSSH's interactive escape character to `~`, so this works even if your user SSH config disables or changes `EscapeChar`. If the terminal remains in a broken raw/no-echo state afterward, run `stty sane`.
-
-```
-coop claude-agents [NAME] [FLAGS] [ARGS...]
-coop ca [NAME] [FLAGS] [ARGS...]
-```
-
-| Flag | Description |
-|------|-------------|
-| `NAME` | Instance name (required if multiple instances exist) |
-| `ARGS...` | Extra arguments passed through to `claude agents` |
-
-Alias: `ca`.
-
-```
-coop claude-agents
-coop ca my-project
-coop ca my-project -- --cwd /workspace
-```
+To open Claude Code's Agent View, run `coop claude` and press Left Arrow. With
+a running instance name, `coop claude NAME -- agents` opens it directly. See
+[Managing background agents](claude-integration.md#managing-background-agents)
+for reconnecting and terminal recovery.
 
 ### `codex`
 
@@ -447,10 +422,11 @@ Gracefully stop a running VM. The instance disk is preserved. Use `start` to rel
 
 On Linux, coop requests a guest reboot over SSH. Firecracker exits when the
 guest finishes shutting down. coop allows 10 seconds for this request and exit,
-then falls back to SIGTERM with a 10-second wait and SIGKILL with a 5-second
-wait. A guest that cannot shut down within the grace period can lose recent
-writes during forced termination. If termination cannot be confirmed, coop
-retains the PID file and socket so you can retry.
+then stops the systemd service and its cgroup. A legacy direct-launch VM retains
+the SIGTERM/SIGKILL fallback. A guest that cannot shut down within the grace
+period can lose recent writes during forced termination. If process death
+cannot be confirmed, coop retains the service evidence, PID file, socket, and
+TAP so you can inspect and retry.
 
 ```
 coop stop [NAME]
@@ -467,16 +443,19 @@ coop stop my-project
 
 ### `destroy`
 
-Stop the VM and remove its resources: disk, config, and SSH entries. Templates and the kernel are preserved unless you pass `--all`.
+Stop the VM and remove its resources: disk, config, SSH entries, and any stopped
+Firecracker jail generations and per-instance VMM identity. Templates and the
+kernel are preserved unless you pass `--all`.
 
 ```
-coop destroy [NAME] [FLAGS]
+coop destroy [NAME]
+coop destroy --all
 ```
 
 | Flag | Description |
 |------|-------------|
 | `NAME` | Instance name (required if multiple instances exist) |
-| `--all` | Remove all instances, templates, kernel, Firecracker binary, and SSH keys |
+| `--all` | Remove all instances, templates, kernel, legacy data-directory Firecracker copies, and SSH keys; retain the shared root-owned managed pair |
 
 ```
 coop destroy my-project
@@ -485,22 +464,19 @@ coop destroy --all
 
 ### `list`
 
-Print every instance with its state (`running` or `stopped`) and selected network mode (`open`/`isolated` for Firecracker, `n/a` for Lima). Reads from local on-disk state only — no SSH probing, so it returns instantly even when VMs are unreachable. Use `status` instead when you need resource usage or per-instance detail.
+Print running instances first, followed by stopped instances, with names sorted alphabetically within each section. Each row shows the name and selected network mode (`open`/`isolated` for Firecracker, `n/a` for Lima). The command checks local backend state without probing over SSH. Use `status` for resource usage or per-instance detail.
 
 ```
 coop list
-coop ls
 ```
-
-Alias: `ls`.
 
 | Flag | Description |
 |------|-------------|
-| `--json` | Emit a JSON array (`[{ "name", "state", "network" }, …]`) instead of the text table; `network` is `open`/`isolated` for Firecracker and `null` for Lima |
+| `--json` | Emit a JSON array (`[{ "name", "state", "network" }, …]`) sorted by name. The `network` value is `open`/`isolated` for Firecracker and `null` for Lima. |
 
 ### `status`
 
-Print instance status. Without a name, lists every instance with its state, selected network mode, image, backend, and resource usage (for running instances). With a name, prints detailed status for that instance.
+Print instance status. Without a name, shows the backend and groups instances into running and stopped tables, alphabetized by name within each group. Both tables show the image and, on Firecracker, the selected network mode. The running table also shows 1-minute load average and memory and disk usage. With a name, prints detailed status for that instance.
 
 ```
 coop status [NAME]
@@ -518,11 +494,20 @@ coop status my-project
 
 With `--json`, a bare `coop status` emits a JSON array and `coop status NAME`
 emits a single object. Each carries the common fields — `name`, `state`
-(`running`/`stopped`), `image`, `backend` (`firecracker`/`lima`), `network`
+(`running`/`stopped`), `image`, `agents`, `restore_pending`,
+`model_apply_pending`, `backend` (`firecracker`/`lima`), `network`
 (`open`/`isolated` for Firecracker or `null` for Lima), and `usage` (raw MiB /
 load, or `null` when stopped or the query fails). The rich
 single-instance text report (guest IP, PID, SSH port, …) is text-only. JSON goes
 to stdout; tracing stays on stderr, so `coop status --json | jq` stays clean.
+
+`agents` is the set recorded when this VM's disk was copied or restored.
+`restore_pending` identifies an interrupted disk replacement or reprovision;
+retry `coop restore VM --image IMAGE --reprovision` to complete it before
+starting or connecting to the VM.
+`model_apply_pending` means a live model change did not finish; restart the VM
+normally to reapply it before launching an agent. `coop shell` and `coop exec`
+remain available for diagnosis when only a model change is pending.
 
 ```
 $ coop status my-project --json
@@ -530,6 +515,9 @@ $ coop status my-project --json
   "name": "my-project",
   "state": "running",
   "image": "default",
+  "agents": ["claude", "codex", "grok"],
+  "restore_pending": null,
+  "model_apply_pending": false,
   "backend": "firecracker",
   "network": "isolated",
   "usage": { "load_1m": 0.12, "mem_used_mib": 512, "mem_total_mib": 2048,
@@ -546,59 +534,68 @@ stale in long-running VMs and in new VMs created from an old image. To refresh
 the image itself instead, rebuild it with `coop setup --rebuild`.
 
 ```
-coop agent update [NAME] [--claude] [--codex] [--grok] [--omp] [--pi] [--check] [-y]
+coop agent update [NAME] [--agent <agent>]...
 ```
 
 | Argument / Flag | Description |
 |-----------------|-------------|
 | `NAME` | Instance name (required if multiple instances exist) |
-| `--claude` | Update Claude Code |
-| `--codex` | Update Codex |
-| `--grok` | Update Grok Build |
-| `--omp` | Update omp |
-| `--pi` | Update pi |
-| `--check` | Only report installed vs. latest versions — change nothing |
-| `-y`, `--yes` | Skip the confirmation prompt |
+| `--agent <agent>` | Agent to update: `claude`, `codex`, `grok`, `omp`, or `pi` (repeatable) |
 
-With no agent flag, every agent is updated; passing every flag is the same as
-passing none. The VM must be running.
+With no `--agent` selector, every agent included in the VM image is updated.
+Repeat `--agent` to update more than one agent. An explicit agent absent from
+the image is rejected. The VM must be running. The command starts the requested
+updates immediately without a confirmation prompt.
 
-`coop agent update --codex` re-runs OpenAI's native installer as the guest
+`coop agent update --agent codex` re-runs OpenAI's native installer as the guest
 user, including when migrating an older direct-binary installation. The full
 package stays in the user's home directory, with `/usr/local/bin/codex` linked
 to `~/.local/bin/codex` and `/usr/local/bin/codex-code-mode-host` linked to the
 same native release. The guest user can also run `codex update` directly
 without sudo.
-Claude Code and Grok Build already auto-update in the background;
-`coop agent update --claude` / `--grok` run `claude update` / `grok update`
-now, synchronously — a convenience rather than a fix.
-`coop agent update --omp` runs `omp update` as the guest user, which downloads
-the latest release binary and checks its SHA-256 before replacing
+Claude Code and Grok Build support automatic updates, depending on their
+settings and whether they run. `coop agent update --agent claude` /
+`--agent grok` run `claude update` / `grok update` now, synchronously.
+`coop agent update --agent omp` runs `omp update` as the guest user, which
+downloads the latest release binary and checks its SHA-256 before replacing
 `~/.local/bin/omp`; omp only checks for updates at startup.
-`coop agent update --pi` runs `pi update` as the guest user, which reinstalls
-the npm package into the guest user's `~/.local` prefix; pi only checks for
-updates at startup.
-
-`--check` reports each agent's installed version and, for Codex, omp, and pi,
-the latest release on GitHub, changing nothing:
+`coop agent update --agent pi` runs `pi update` as the guest user, which
+reinstalls the npm package into the guest user's `~/.local` prefix; pi only
+checks for updates at startup.
 
 ```
-$ coop agent update my-project --check
-Claude Code  1.2.3            up to date (auto-updates in background)
-Codex        0.4.1 → 0.5.0    update available — run: coop agent update --codex
-Grok Build   1.0.24           up to date (auto-updates in background)
+coop agent update                                      # every agent in the image, resolved instance
+coop agent update my-project                           # every agent in the image, instance "my-project"
+coop agent update --agent codex                        # Codex only
+coop agent update --agent claude --agent grok          # Claude Code and Grok Build
+coop agent update --agent omp --agent pi               # omp and pi
+```
+
+### `agent status`
+
+Report each selected agent's installed version and, for Codex, omp, and pi,
+the latest release on GitHub. This command changes nothing. For Claude Code and Grok
+Build, it does not check the latest version or whether automatic updates ran.
+
+```
+coop agent status [NAME] [--agent <agent>]...
+```
+
+| Argument / Flag | Description |
+|-----------------|-------------|
+| `NAME` | Instance name (required if multiple instances exist) |
+| `--agent <agent>` | Agent to report: `claude`, `codex`, `grok`, `omp`, or `pi` (repeatable) |
+
+With no `--agent` selector, every agent included in the VM image is reported.
+An explicit agent absent from the image is rejected. The VM must be running.
+
+```
+$ coop agent status my-project
+Claude Code  1.2.3            latest version not checked
+Codex        0.4.1 → 0.5.0    update available — run: coop agent update --agent codex
+Grok Build   1.0.24           latest version not checked
 omp          18.4.12          up to date
 pi           1.0.0            up to date
-```
-
-```
-coop agent update                 # every agent, resolved instance
-coop agent update my-project      # every agent, instance "my-project"
-coop agent update --codex         # Codex only
-coop agent update --grok          # Grok Build only
-coop agent update --omp           # omp only
-coop agent update --pi            # pi only
-coop agent update --check         # report versions, change nothing
 ```
 
 ### `model`
@@ -618,8 +615,8 @@ coop model [NAME] [local|remote]
 | `local` | Route this VM's agents at a host-side local model server |
 | `remote` | Restore cloud defaults (Anthropic / OpenAI) |
 
-With no subcommand, `model` prints the current mode and the endpoint each tool
-(Claude, Codex) resolves to:
+With no subcommand, `model` prints the current mode and the endpoint each
+installed Claude or Codex tool resolves to:
 
 ```
 $ coop model my-project
@@ -636,20 +633,25 @@ that has neither, and only in an interactive terminal, coop prompts for a host
 URL, model name, and optional auth token, then saves that endpoint for the
 instance. (A non-interactive run declines the prompt.) If no tool ends up with
 an endpoint, the command fails. Claude and Codex are independent: you can put
-one on a local model and leave the other on cloud.
+one on a local model and leave the other on cloud. A Grok-only image has no
+local-model integration, so `model local` reports how to use a Claude or Codex
+image instead.
 
 Interactive input is bounded: model names accept up to 1 KiB, URLs up to 8
 KiB, and tokens up to 64 KiB. Token input is not echoed. The endpoint workflow
 requires a terminal because its confirmation, URL, and model prompts are
 interactive.
 
-`coop model NAME remote` switches back to cloud defaults for both tools. Saved
+`coop model NAME remote` switches back to cloud defaults for installed tools. Saved
 endpoints are kept, so a later `local` does not re-prompt.
 
 Switching never requires a VM restart — coop rewrites the guest config live over
 SSH when the VM is running, or saves it to apply on the next start. An
 already-running `claude`/`codex` reads its config at launch, so relaunch the
 agent (for example `coop claude NAME`) to pick up the change.
+If a live apply fails or the VM stops mid-apply, `coop model` and `coop status`
+report a pending change. Restart normally to reapply it before launching an
+agent. `coop shell` and `coop exec` remain available for diagnosis.
 
 ```
 coop model
@@ -689,7 +691,9 @@ supported agent paths, maintenance, persistence, and limitations.
 
 ### `logs`
 
-Stream the VM serial console output.
+Show the VM serial console output. On Linux, a stopped Firecracker VM can
+show its saved recent log with `coop logs NAME`; use this after a failed boot
+without restarting the VM. `--follow` requires a running VM.
 
 ```
 coop logs [NAME] [FLAGS]
@@ -771,7 +775,6 @@ readable by the guest user first, for example with
 
 Open VS Code or Zed connected to the guest VM over SSH, or use `--web` to run
 a browser editor inside the VM.
-`coop vscode` remains as an alias.
 
 ```
 coop editor [NAME] [--project PATH] [--editor code|zed] [--clean]
@@ -790,6 +793,7 @@ coop editor [NAME] --web [--project PATH] [--port PORT]
 ```
 coop editor
 coop editor my-project --project /workspace/subdir
+coop editor my-project --editor code
 coop editor my-project --editor zed
 coop editor my-project --clean
 coop editor my-project --web
@@ -868,7 +872,7 @@ workspace directory in bulk, use [`push`](#push) / [`pull`](#pull) instead.
 
 ### `images`
 
-List or delete golden images. Without flags, prints every image with its profiles, creation date, and size.
+List or delete golden images. Without flags, prints every image with its installed agents, profiles, creation date, and size.
 
 ```
 coop images [FLAGS]
@@ -884,7 +888,8 @@ coop images
 coop images --delete old-image
 ```
 
-With `--json`, each element is `{ "name", "profiles", "created", "size_bytes" }`.
+With `--json`, each element is `{ "name", "agents", "profiles", "created", "size_bytes" }`.
+If image metadata is unreadable, `agents` is `null` rather than a guessed set.
 Absence is modelled honestly: `profiles` is `[]` (not `"none"`), `created` is
 `null` (not `"unknown"`), and `size_bytes` is the raw byte count (the text path's
 `"8.0 GiB"` is presentation only).
@@ -993,7 +998,7 @@ coop restore [NAME] [--image <name>] [--reprovision] [-y] [--no-agents] [--no-pr
 | `--reprovision` | Provision the new disk as a first boot and leave the instance running (see below) |
 | `-y`, `--yes` | Skip the `--reprovision` confirmation prompt (required when stdin is not a TTY). Requires `--reprovision` |
 | `--no-agents` | Skip injecting Claude Code, Codex, Grok Build, omp, and pi credentials/config into the VM. Requires `--reprovision` |
-| `--no-prompt` | Suppress the interactive prompt to set up a scoped GitHub PAT. Requires `--reprovision` |
+| `--no-prompt` | Suppress the interactive VM PAT binding prompt. Requires `--reprovision`. |
 
 Unlike `destroy` + `up --image`, `restore` keeps the same instance identity (name, index, IP) instead of allocating a new one. The disk is reset to the image's size, so restoring an image built before a `coop resize` returns the instance to the smaller size.
 
@@ -1119,6 +1124,11 @@ See also the [`updates` section](configuration.md#updates-section) of the config
 
 Remove the coop binary and, optionally, its data directories (`~/.coop` and the update-check state). Refuses to remove the binary when it lives under `target/debug/` or `target/release/` so `cargo run -- uninstall` does not delete your build artifact.
 
+On Linux, removing data also reaps each instance's stopped Firecracker jail and
+VMM identity. Uninstall leaves the shared root-owned Firecracker/jailer pair
+under `/var/lib/coop/firecracker/v1.18.0/`. An administrator can remove that
+release directory once no user has a VM depending on it.
+
 ```
 coop uninstall [FLAGS]
 ```
@@ -1189,7 +1199,7 @@ coop github <subcommand>
 | `setup-pat [--repo owner/name]` | Run the wizard end-to-end: open the prefilled GitHub PAT-creation form, validate the pasted token against `api.github.com`, store it in a chosen secret manager (Keychain / Secret Service / 1Password / file), and write a `[github.pat."owner/repo"]` entry. The repo is auto-detected from `git remote get-url origin` when `--repo` is omitted. |
 | `rotate-pat --repo owner/name` | Re-run the wizard for an existing entry (FGPATs expire — max 1 year). |
 | `status [--vm NAME] [--probe] [--json]` | List configured entries and their storage backend. By default the cmd-invocation is *not* resolved (so Keychain / 1Password prompts don't fire). Pass `--probe` to also resolve each entry and report whether the secret store still serves it. Pass `--json` for machine-readable output. |
-| `forget-pat --repo owner/name` | Delete the stored secret from its backend and drop the `[github.pat."owner/repo"]` entry. Does **not** add a skip marker — use the auto-prompt's `never` answer if you want coop to stop asking about this repo. Does **not** revoke the PAT on GitHub. |
+| `forget-pat --repo owner/name` | Delete the stored secret from its backend and drop the `[github.pat."owner/repo"]` entry. Does **not** revoke the PAT on GitHub. |
 
 If the suggested read/write permissions suit your needs, only select the repositories under **Repository access** before generating the token. Otherwise, restrict the permissions further. See the [prefilled fields and permissions](configuration.md#fine-grained-pat-github--pat).
 
@@ -1212,13 +1222,17 @@ coop github forget-pat --repo trailofbits/coop
 `file`, or `null` when unparseable) and `probe` (`ok`/`unexpected_format`/
 `resolve_failed`, or `null` unless `--probe`). The token value is never emitted.
 
-With `--vm NAME`, status also includes `vm: { "name", "assigned_entry", "source" }`.
-`assigned_entry` is a stored entry key or `null`; `source` is `assignment`,
-`missing_assignment`, `repository`, `auto`, `env`, `off`, or `no_matching_entry`.
-The configured entry list remains present. `missing_assignment` means restore
-the entry or unassign it; malformed state produces an error. `--probe` tests
-retrieval, not GitHub permissions. See [VM PAT assignments](configuration.md#assign-an-existing-pat-to-a-vm)
-for precedence, opt-out, conflicts, rotation, and bootstrap timing.
+With `--vm NAME`, status includes `name`, `assigned_entry`, `effective_entry`,
+`suggested_entry`, `suggestion_source`, `recorded_target`, `source`, and
+`guidance`. `source` is `assignment`, `missing_assignment`, `corrupt`,
+`selection_error`, `unbound`, `disabled`, `auto`, `env`, or `off`. A
+`selection_error` retains the underlying failure, such as a managed token
+override conflict, in `guidance`. `effective_entry` is the
+entry coop would forward now; the suggestion never authorizes a token.
+This replaces the older `repository` and `no_matching_entry` source values;
+scripts should migrate to `effective_entry` and treat `unbound` as no PAT.
+The configured entry list remains present. `--probe` tests retrieval, not
+GitHub permissions. See [VM PAT assignments](configuration.md#assign-an-existing-pat-to-a-vm).
 
 ### `proxy`
 

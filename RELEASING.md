@@ -55,8 +55,9 @@ those remain the preflight's job.
    `CHANGELOG.md`. The text under it becomes the GitHub release notes verbatim,
    so read it as release notes. Start a fresh empty `## Unreleased` above it.
 
-5. **Run the preflight.** It refuses to pass until the version sources agree and
-   the tag is free, then runs the full gate:
+5. **Run the preflight.** It checks the committed `Cargo.lock` before running
+   Cargo, then checks that the version sources agree and the tag is free before
+   running the full gate:
 
    ```bash
    ./scripts/preflight-release.sh
@@ -120,11 +121,18 @@ those remain the preflight's job.
    download, so confirm the asset on the release page (step 9's first bullet)
    before concluding it is missing.
 
+10. **Merge the Homebrew formula PR.** Select **Approve workflows to run**,
+    then merge once the macOS build and tests pass.
+
 ## If the tag run fails
+
+If **Open Homebrew formula PR** fails, fix the error and select **Re-run failed
+jobs**. If GitHub denies PR creation, enable **Allow GitHub Actions to create
+and approve pull requests** under **Settings → Actions → General**.
 
 **Immutable releases are enabled org-wide, so a version cannot be recovered.**
 Once `vX.Y.Z` is pushed, that version is spent: you cannot move or re-tag it and
-re-run the release. A red `release.yml` run means you **bump to the next patch
+re-run the release. A failure before publication means you **bump to the next patch
 version and cut a fresh release** — go back to step 2 with `vX.Y.(Z+1)`.
 
 This is why the preflight matters: `release.yml` re-runs CI and then builds the

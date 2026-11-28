@@ -12,14 +12,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::agents::AgentKind;
+use crate::agents::AgentId;
 use crate::cmd::Cmd;
 #[cfg(target_os = "linux")]
 use crate::config::Instance;
 use crate::config::{CoopConfig, ImageName, InstanceName};
 use crate::guest::{
-    BASE_PACKAGES, DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_DOCKER_REPO,
-    SCRIPT_GH_REPO, SCRIPT_LOCALE, resolve_profiles,
+    DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO,
+    SCRIPT_LOCALE, resolve_profiles,
 };
 use crate::setup_tool::SetupTool;
 use crate::sha256_hash::Sha256Hash;
@@ -32,6 +32,7 @@ pub(crate) const SETUP_TOOL_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60
 // (`https://spec.ccfc.min.s3.amazonaws.com`) fails TLS wildcard-cert matching.
 const S3_BUCKET: &str = "https://s3.amazonaws.com/spec.ccfc.min";
 const GH_RELEASES: &str = "https://github.com/firecracker-microvm/firecracker/releases";
+const FIRECRACKER_ARCHIVE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Monotonic version bumped when the base install script changes
 /// in a way that requires rebuilding templates.
@@ -42,6 +43,7 @@ pub const TEMPLATE_VERSION: u32 = 2;
 pub struct SetupOptions {
     pub skip_confirm: bool,
     pub rebuild: bool,
+    pub agents: Option<crate::agents::AgentSet>,
     pub profiles: Vec<ProfileDef>,
     pub extra_packages: Vec<String>,
     pub post_install: Option<PathBuf>,
@@ -113,6 +115,8 @@ pub(crate) fn validate_explicit_setup_inputs<T>(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateConfig {
     pub version: u32,
+    #[serde(default)]
+    pub(crate) agents: crate::agents::AgentSet,
     pub created: String,
     pub install_script_hash: Sha256Hash,
     pub profiles: Vec<String>,
@@ -193,26 +197,27 @@ impl TemplateConfig {
     }
 
     /// Marketplaces and plugins baked into this image for `agent`.
-    pub fn baked(&self, agent: AgentKind) -> (&[String], &[String]) {
+    pub(crate) fn baked(&self, agent: AgentId) -> (&[String], &[String]) {
         match agent {
-            AgentKind::Claude => (&self.marketplaces, &self.plugins),
-            AgentKind::Codex => (&self.codex_marketplaces, &self.codex_plugins),
-            AgentKind::Grok => (&self.grok_marketplaces, &self.grok_plugins),
-            AgentKind::Omp => (&self.omp_marketplaces, &self.omp_plugins),
-            AgentKind::Pi => (&[], &self.pi_packages),
+            AgentId::Claude => (&self.marketplaces, &self.plugins),
+            AgentId::Codex => (&self.codex_marketplaces, &self.codex_plugins),
+            AgentId::Grok => (&self.grok_marketplaces, &self.grok_plugins),
+            AgentId::Omp => (&self.omp_marketplaces, &self.omp_plugins),
+            AgentId::Pi => (&[], &self.pi_packages),
         }
     }
 
     /// Record the marketplaces and plugins baked into this image for `agent`.
-    pub fn set_baked(&mut self, agent: AgentKind, lists: (Vec<String>, Vec<String>)) {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn set_baked(&mut self, agent: AgentId, lists: (Vec<String>, Vec<String>)) {
         let (marketplaces, plugins) = match agent {
-            AgentKind::Claude => (&mut self.marketplaces, &mut self.plugins),
-            AgentKind::Codex => (&mut self.codex_marketplaces, &mut self.codex_plugins),
-            AgentKind::Grok => (&mut self.grok_marketplaces, &mut self.grok_plugins),
-            AgentKind::Omp => (&mut self.omp_marketplaces, &mut self.omp_plugins),
-            // pi has no marketplaces (see `AgentKind::configured_plugins`), so
+            AgentId::Claude => (&mut self.marketplaces, &mut self.plugins),
+            AgentId::Codex => (&mut self.codex_marketplaces, &mut self.codex_plugins),
+            AgentId::Grok => (&mut self.grok_marketplaces, &mut self.grok_plugins),
+            AgentId::Omp => (&mut self.omp_marketplaces, &mut self.omp_plugins),
+            // pi has no marketplaces (see `AgentId::configured_plugins`), so
             // only its packages are recorded.
-            AgentKind::Pi => {
+            AgentId::Pi => {
                 self.pi_packages = lists.1;
                 return;
             }
@@ -221,12 +226,71 @@ impl TemplateConfig {
     }
 }
 
+/// Resolve a setup selector while the image publication lock is held.
+/// A readable legacy record defaults to all agents; a damaged record for an
+/// existing disk cannot safely tell us which agents to preserve.
+pub(crate) fn resolve_image_agents(
+    cfg: &CoopConfig,
+    image: &ImageName,
+    disk_exists: bool,
+    requested: Option<&crate::agents::AgentSet>,
+    rebuild: bool,
+) -> Result<crate::agents::AgentSet> {
+    if !disk_exists {
+        return Ok(requested.cloned().unwrap_or_default());
+    }
+    match TemplateConfig::load_for(cfg, image) {
+        Ok(existing) => {
+            if let Some(requested) = requested {
+                if disk_exists && !rebuild && requested != &existing.agents {
+                    bail!(
+                        "Image '{image}' contains {}; changing its agent set requires \
+                         `coop setup --image {image} --agent {} --rebuild` or a new image name",
+                        existing.agents.names(),
+                        requested.names().replace(',', " --agent "),
+                    );
+                }
+                Ok(requested.clone())
+            } else {
+                Ok(existing.agents)
+            }
+        }
+        Err(error) if disk_exists && !rebuild => {
+            bail!(
+                "Image '{image}' exists but its metadata cannot be read ({error:#}); \
+                 use `coop setup --image {image} --rebuild` to replace it"
+            )
+        }
+        Err(_) => Ok(requested.cloned().unwrap_or_default()),
+    }
+}
+
+/// Early, read-only selection check. The image lock path repeats this check
+/// immediately before any build or publication side effect.
+pub(crate) fn preflight_setup_agent_selection(
+    cfg: &CoopConfig,
+    opts: &SetupOptions,
+) -> Result<crate::agents::AgentSet> {
+    #[cfg(target_os = "macos")]
+    let disk_exists = cfg.lima_base_path(&opts.image).exists();
+    #[cfg(not(target_os = "macos"))]
+    let disk_exists = cfg.template_path_for(&opts.image).exists();
+    resolve_image_agents(
+        cfg,
+        &opts.image,
+        disk_exists,
+        opts.agents.as_ref(),
+        opts.rebuild,
+    )
+}
+
 // ── Public entry points ───────────────────────────────────────
 
 /// Run the full setup: check prerequisites, install Firecracker,
 /// fetch kernel, and build template rootfs.
 #[cfg(target_os = "linux")]
 pub fn run(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
+    preflight_setup_agent_selection(cfg, opts)?;
     execute_setup_phases(
         || preflight_bootstrap(cfg),
         || {
@@ -245,6 +309,7 @@ pub fn run(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
             for prefix in [
                 ".coop-firecracker-download-",
                 ".coop-firecracker-extract-",
+                ".coop-firecracker-stage-",
                 ".coop-rootfs-download-",
             ] {
                 cleanup_stale_staging(&cfg.data_dir, prefix)?;
@@ -259,8 +324,9 @@ pub fn run(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
     )?;
 
     eprintln!(
-        "\nSetup complete. All artifacts are in {}/",
-        cfg.data_dir.display()
+        "\nSetup complete. VM artifacts are in {}/; the managed Firecracker/jailer pair is in {}/.",
+        cfg.data_dir.display(),
+        crate::firecracker_install::release_dir().display()
     );
     eprintln!("Run `coop up` in a project directory to launch a VM.");
     Ok(())
@@ -304,6 +370,8 @@ const IMAGE_TOOLS: &[SetupTool] = &[
     SetupTool::Unsquashfs,
     SetupTool::SshKeygen,
     SetupTool::Mkdir,
+    SetupTool::Install,
+    SetupTool::Mv,
     SetupTool::Tee,
     SetupTool::Chroot,
     SetupTool::Rmdir,
@@ -314,6 +382,7 @@ const IMAGE_TOOLS: &[SetupTool] = &[
 
 #[cfg(target_os = "linux")]
 pub(crate) fn preflight_bootstrap(cfg: &CoopConfig) -> Result<()> {
+    crate::firecracker_install::require_managed_path(&cfg.firecracker_bin)?;
     for tool in BOOTSTRAP_TOOLS {
         tool.resolve()?;
     }
@@ -765,25 +834,15 @@ const GUEST_HOSTS_ALIAS_IP: &str = "127.0.1.1";
 /// few hundred bytes.
 const MAX_GUEST_HOSTS_BYTES: usize = 64 * 1024;
 
-/// One byte under Linux's `HOST_NAME_MAX` of 64, which POSIX counts without
-/// the terminator. A 57-character instance name is already pathological, so
-/// the spare byte is free — and the clamp holds even where the limit is read
-/// as including the terminator.
+/// One byte under Linux's `HOST_NAME_MAX` of 64. `InstanceName` is limited to
+/// 58 ASCII bytes, so the `coop-` prefix always fits without truncation.
 const MAX_GUEST_HOSTNAME_LEN: usize = 63;
 
-/// The guest hostname for an instance: `claude-<name>`, clamped to fit
-/// `HOST_NAME_MAX`.
-///
-/// Instance names allow 64 characters, so the prefixed form reaches 71 — past
-/// the kernel's limit. An over-long name cannot reach
-/// the running hostname intact, so `/etc/hostname` and the `/etc/hosts` alias
-/// would then name different things. Deriving both from this one value is what
-/// keeps them equal.
+/// The guest hostname for an instance: `coop-<name>`. The validated name
+/// guarantees this is a portable static hostname that fits `HOST_NAME_MAX`.
 fn guest_hostname(name: &InstanceName) -> String {
-    // `truncate` is a byte index, and `InstanceName` is validated ASCII, so
-    // every index is a char boundary.
-    let mut hostname = format!("claude-{name}");
-    hostname.truncate(MAX_GUEST_HOSTNAME_LEN);
+    let hostname = format!("coop-{name}");
+    debug_assert!(hostname.len() <= MAX_GUEST_HOSTNAME_LEN);
     hostname
 }
 
@@ -792,7 +851,7 @@ fn guest_hostname(name: &InstanceName) -> String {
 ///
 /// `sudo` resolves the machine's own hostname on every invocation, so a
 /// hostname with no hosts entry makes it print `unable to resolve host` ahead
-/// of each `sudo` command in the guest. The template ships `claude-vm`
+/// of each `sudo` command in the guest. The template ships `coop-vm`
 /// (`scripts/guest/guest-config.sh`) while each instance gets its own name, so
 /// the two files have to move together.
 #[cfg(target_os = "linux")]
@@ -1184,6 +1243,13 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     if !opts.rebuild {
         validate_image_publication(cfg, image)?;
     }
+    let agents = resolve_image_agents(
+        cfg,
+        image,
+        template.exists(),
+        opts.agents.as_ref(),
+        opts.rebuild,
+    )?;
     // A legacy checkpoint must not be replaced implicitly, even when its
     // recipe hashes differ from today's setup inputs.
     if template.exists()
@@ -1200,9 +1266,11 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         );
     }
     let (profiles, extra_packages) = resolve_template_config(cfg, opts)?;
+    report_skipped_claude_profile_plugins(image, &profiles, &agents);
 
     // Compose the install recipe and compute its hashes.
-    let recipe_script = compose_recipe(&profiles, &extra_packages, &opts.guest_user);
+    let recipe_script =
+        compose_recipe_for_agents(&profiles, &extra_packages, &opts.guest_user, &agents);
     let post_install_content = load_post_install(opts.post_install.as_ref())?;
     let recipe = BuildRecipe {
         profiles: &profiles,
@@ -1244,6 +1312,7 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     // swap. Constructing it once also pins a single `created` timestamp.
     let template_config = TemplateConfig {
         version: TEMPLATE_VERSION,
+        agents: agents.clone(),
         created: utc_timestamp(),
         install_script_hash: recipe.script_hash,
         profiles: profile_names(recipe.profiles),
@@ -1373,9 +1442,7 @@ fn build_template(
         "    3. Create a {} GiB ext4 template image",
         cfg.vm.template_size_gib
     );
-    eprintln!(
-        "    4. Install Docker, Claude Code, Codex, Grok Build, omp, pi, and profile packages"
-    );
+    eprintln!("    4. Install Docker, selected coding agents, and profile packages");
     eprintln!("  Image: {image}");
     eprintln!("  Output: {}", cfg.template_path_for(image).display());
     eprintln!();
@@ -1402,6 +1469,7 @@ fn build_template(
         output_path,
         &full_script,
         &opts.guest_user,
+        &template_config.agents,
         opts.builder_timeout,
     )?;
     // A root post-install script can replace or disable the control listener.
@@ -1415,6 +1483,7 @@ fn build_template(
     if let Err(e) = SetupTool::Rm
         .elevated()?
         .arg("-rf")
+        .arg("--")
         .arg(&unpack_dir)
         .run_bounded(SETUP_TOOL_DEADLINE)
     {
@@ -1433,7 +1502,7 @@ fn build_template(
 /// If CLI flags provide profiles or packages, use those.
 /// Otherwise, reuse the previous template config (resolving the persisted
 /// profile names against the current builtin/custom set).
-fn resolve_template_config(
+pub(crate) fn resolve_template_config(
     cfg: &CoopConfig,
     opts: &SetupOptions,
 ) -> Result<(Vec<ProfileDef>, Vec<String>)> {
@@ -1447,6 +1516,23 @@ fn resolve_template_config(
     }
 
     Ok((Vec::new(), Vec::new()))
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "setup reports skipped profile plugins to the user"
+)]
+pub(crate) fn report_skipped_claude_profile_plugins(
+    image: &ImageName,
+    profiles: &[ProfileDef],
+    agents: &crate::agents::AgentSet,
+) {
+    if agents.contains(crate::agents::AgentId::Claude) {
+        return;
+    }
+    for plugin in profiles.iter().flat_map(|profile| &profile.plugins) {
+        eprintln!("Skipping Claude plugin {plugin}: Claude is not in image '{image}'");
+    }
 }
 
 fn load_post_install(path: Option<&PathBuf>) -> Result<Option<String>> {
@@ -1466,10 +1552,25 @@ fn load_post_install(path: Option<&PathBuf>) -> Result<Option<String>> {
 ///
 /// This portion is hashed for staleness detection.
 /// Does NOT include version marker, post-install script, or cleanup.
+#[cfg(test)]
 fn compose_recipe(
     profiles: &[ProfileDef],
     extra_packages: &[String],
     guest_user: &GuestUser,
+) -> String {
+    compose_recipe_for_agents(
+        profiles,
+        extra_packages,
+        guest_user,
+        &crate::agents::AgentSet::default(),
+    )
+}
+
+fn compose_recipe_for_agents(
+    profiles: &[ProfileDef],
+    extra_packages: &[String],
+    guest_user: &GuestUser,
+    agents: &crate::agents::AgentSet,
 ) -> String {
     // Collect and deduplicate profile + extra apt packages
     let mut extra_apt: Vec<&str> = profiles
@@ -1502,6 +1603,7 @@ fn compose_recipe(
     s.push_str("\nexport GUEST_USER='");
     s.push_str(guest_user.as_str());
     s.push_str("'\n");
+    append_agent_exports(&mut s, agents);
 
     // Install base packages first (provides curl/gpg for repo setup)
     s.push_str("echo '  [guest] Installing core tools...'\n");
@@ -1509,7 +1611,7 @@ fn compose_recipe(
         "apt-get install -y -qq \"${APT_OPTS[@]}\" \
          --no-install-recommends \\\n    ",
     );
-    s.push_str(&BASE_PACKAGES.join(" "));
+    s.push_str(&crate::guest::base_packages_for_agents(agents).join(" "));
     s.push_str(" < /dev/null\n");
     s.push_str(SCRIPT_LOCALE);
     s.push('\n');
@@ -1570,16 +1672,32 @@ fn compose_recipe(
         s.push_str("exit 1\n");
     }
 
-    // Guest config configures the guest user — must come before claude-code.
+    // Guest config sets the user and shortcuts before selected installers run.
     s.push_str(SCRIPT_GUEST_CONFIG);
-    // Agent installers run as root in the chroot and install for the guest user.
-    for agent in AgentKind::ALL {
+    // Selected agent installers run as root in the chroot and install for
+    // the guest user.
+    for agent in agents.iter() {
         for script in agent.install_scripts() {
             s.push_str(script);
         }
     }
 
     s
+}
+
+fn append_agent_exports(script: &mut String, agents: &crate::agents::AgentSet) {
+    use crate::agents::AgentId;
+    for (name, agent) in [
+        ("CLAUDE", AgentId::Claude),
+        ("CODEX", AgentId::Codex),
+        ("GROK", AgentId::Grok),
+    ] {
+        script.push_str("export COOP_HAS_");
+        script.push_str(name);
+        script.push('=');
+        script.push(if agents.contains(agent) { '1' } else { '0' });
+        script.push('\n');
+    }
 }
 
 /// Compose the full chroot script from recipe + marker + post-install + cleanup.
@@ -1785,10 +1903,12 @@ fn install_system_packages(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
 }
 
 fn install_firecracker(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
-    let fc_path = cfg.data_dir.join("firecracker");
-    if existing_firecracker_ready(&fc_path)? {
+    let fc_path = crate::firecracker_install::firecracker_path();
+    if managed_release_exists()? {
+        crate::firecracker_install::verify_pair()
+            .context("Managed Firecracker installation is incomplete or untrusted")?;
         step(&format!(
-            "Firecracker binary: already at {}",
+            "Firecracker/jailer pair: already at {}",
             fc_path.display()
         ));
         return Ok(());
@@ -1798,9 +1918,8 @@ fn install_firecracker(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
 
     let arch = Architecture::current()?;
 
-    eprintln!("  Discovering latest Firecracker release...");
-    let latest = discover_latest_fc_version()?;
-    eprintln!("  Latest version: {latest}");
+    let latest = FirecrackerRelease::parse(crate::firecracker_install::RELEASE)?;
+    eprintln!("  Managed version: {latest}");
 
     let tarball_name = format!("firecracker-{latest}-{arch}.tgz");
     let url = format!("{GH_RELEASES}/download/{latest}/{tarball_name}");
@@ -1823,7 +1942,9 @@ fn install_firecracker(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
     curl_output(
         &SetupTool::Curl
             .command()?
-            .args(["-fSL", "-o"])
+            .args(["-fSL", "--max-filesize"])
+            .arg(FIRECRACKER_ARCHIVE_MAX_BYTES.to_string())
+            .arg("-o")
             .arg(tarball.path())
             .arg(&url),
         Duration::from_secs(3600),
@@ -1831,7 +1952,12 @@ fn install_firecracker(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
     )
     .context("Failed to download Firecracker tarball")?;
 
-    extract_firecracker_archive(tarball.path(), &cfg.data_dir, &latest, arch)?;
+    let expected = crate::firecracker_install::expected_archive_hash()?;
+    let extracted =
+        extract_firecracker_archive(tarball.path(), &cfg.data_dir, &latest, arch, expected)?;
+    publish_managed_firecracker_pair(extracted.path(), &latest, arch)?;
+    crate::firecracker_install::verify_pair()
+        .context("Published Firecracker/jailer pair failed verification")?;
 
     // Do not execute a network artifact merely to print a version string.
     eprintln!("  Installed Firecracker {latest}");
@@ -1839,13 +1965,26 @@ fn install_firecracker(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
     Ok(())
 }
 
+fn managed_release_exists() -> Result<bool> {
+    path_exists_without_following_links(&crate::firecracker_install::release_dir())
+}
+
+fn path_exists_without_following_links(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+    }
+}
+
 fn extract_firecracker_archive(
     tarball: &Path,
     data_dir: &Path,
     latest: &FirecrackerRelease,
     arch: Architecture,
-) -> Result<()> {
-    let fc_path = data_dir.join("firecracker");
+    expected: Sha256Hash,
+) -> Result<tempfile::TempDir> {
+    verify_firecracker_archive(tarball, expected, FIRECRACKER_ARCHIVE_MAX_BYTES)?;
     let strip_prefix = format!("release-{latest}-{arch}/firecracker-{latest}-{arch}");
     let gzip = SetupTool::Gzip.resolve()?;
     let extracted_dir = tempfile::Builder::new()
@@ -1869,17 +2008,8 @@ fn extract_firecracker_archive(
         .path()
         .join(format!("firecracker-{latest}-{arch}"));
     ensure_extracted_regular_file(&extracted)?;
-    SetupTool::Chmod
-        .command()?
-        .arg("+x")
-        .arg(&extracted)
-        .run_bounded(SETUP_TOOL_DEADLINE)
-        .context("Failed to make Firecracker executable")?;
-    fs::rename(&extracted, &fc_path).context("Failed to publish Firecracker binary")?;
-
-    // Also extract the jailer
     let jailer_prefix = format!("release-{latest}-{arch}/jailer-{latest}-{arch}");
-    if let Err(e) = SetupTool::Tar
+    SetupTool::Tar
         .command()?
         .args(["-xf"])
         .arg(tarball)
@@ -1890,41 +2020,193 @@ fn extract_firecracker_archive(
         .arg("--strip-components=1")
         .arg(&jailer_prefix)
         .run_bounded(SETUP_TOOL_DEADLINE)
-    {
-        tracing::debug!("Failed to extract jailer from tarball (non-fatal): {e}");
-    }
+        .context("Failed to extract matching Firecracker jailer")?;
     let jailer_extracted = extracted_dir.path().join(format!("jailer-{latest}-{arch}"));
-    let jailer_target = data_dir.join("jailer");
-    if jailer_extracted.exists() {
-        let result = (|| {
-            ensure_extracted_regular_file(&jailer_extracted)?;
-            SetupTool::Chmod
-                .command()?
-                .arg("+x")
-                .arg(&jailer_extracted)
-                .run_bounded(SETUP_TOOL_DEADLINE)?;
-            fs::rename(&jailer_extracted, &jailer_target)?;
-            Ok::<(), anyhow::Error>(())
-        })();
-        if let Err(error) = result {
-            tracing::debug!("Failed to publish jailer binary (non-fatal): {error}");
-        }
+    ensure_extracted_regular_file(&jailer_extracted)?;
+    for component in [&extracted, &jailer_extracted] {
+        SetupTool::Chmod
+            .command()?
+            .arg("+x")
+            .arg(component)
+            .run_bounded(SETUP_TOOL_DEADLINE)
+            .context("Failed to make Firecracker release component executable")?;
     }
+    Ok(extracted_dir)
+}
 
+fn verify_firecracker_archive(tarball: &Path, expected: Sha256Hash, max_bytes: u64) -> Result<()> {
+    use sha2::Digest as _;
+
+    let mut file = fs::File::open(tarball).context("Failed to open Firecracker archive")?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut size = 0_u64;
+    loop {
+        let count =
+            io::Read::read(&mut file, &mut buffer).context("Failed to read Firecracker archive")?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        if size > max_bytes {
+            bail!("Firecracker release archive exceeds the download size limit");
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let actual: Sha256Hash = hex::encode(hasher.finalize()).parse()?;
+    if actual != expected {
+        bail!("Firecracker release archive checksum does not match the pinned digest");
+    }
     Ok(())
 }
 
-fn existing_firecracker_ready(path: &Path) -> Result<bool> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("Cannot inspect existing Firecracker binary"),
-    };
-    if !metadata.file_type().is_file() {
-        bail!("Existing Firecracker path is not a regular file; repair it before retrying setup");
+fn publish_managed_firecracker_pair(
+    extracted: &Path,
+    release: &FirecrackerRelease,
+    arch: Architecture,
+) -> Result<()> {
+    use crate::host_tool::{TrustedToolPolicy, validate_trusted_path};
+
+    let policy = TrustedToolPolicy::new("/", [], 0);
+    validate_trusted_path(Path::new("/var/lib"), &policy)
+        .map_err(anyhow::Error::msg)
+        .context("Firecracker installation requires a trusted /var/lib")?;
+    if path_exists_without_following_links(Path::new("/var/lib/coop"))? {
+        validate_trusted_path(Path::new("/var/lib/coop"), &policy)
+            .map_err(anyhow::Error::msg)
+            .context("Existing /var/lib/coop is not trusted")?;
     }
-    Ok(metadata.permissions().mode() & 0o111 != 0)
+    let root = crate::firecracker_install::install_root();
+    if path_exists_without_following_links(root)? {
+        validate_trusted_path(root, &policy)
+            .map_err(anyhow::Error::msg)
+            .context("Firecracker installation root is not trusted")?;
+    } else {
+        SetupTool::Mkdir
+            .elevated()?
+            .args(["-p", "-m", "0755"])
+            .arg(root)
+            .run_bounded(SETUP_TOOL_DEADLINE)
+            .context("Failed to create root-owned Firecracker installation root")?;
+        validate_trusted_path(root, &policy)
+            .map_err(anyhow::Error::msg)
+            .context("Created Firecracker installation root is not trusted")?;
+    }
+    let _installation_lock =
+        crate::fs_util::lock_existing_dir_bounded(root, Duration::from_secs(30))?;
+    cleanup_stale_managed_firecracker_staging(root, &policy)?;
+    if managed_release_exists()? {
+        return crate::firecracker_install::verify_pair()
+            .context("Concurrent managed Firecracker installation is not trusted");
+    }
+
+    let parent = extracted
+        .parent()
+        .context("Firecracker extraction has no parent directory")?;
+    let random_name = tempfile::Builder::new()
+        .prefix(".coop-firecracker-stage-")
+        .tempfile_in(parent)
+        .context("Failed to choose Firecracker installation staging name")?;
+    let stage_name = random_name
+        .path()
+        .file_name()
+        .context("Firecracker installation staging name is missing")?;
+    let stage = root.join(stage_name);
+    SetupTool::Mkdir
+        .elevated()?
+        .args(["-m", "0700"])
+        .arg(&stage)
+        .run_bounded(SETUP_TOOL_DEADLINE)
+        .context("Failed to create root-owned Firecracker staging directory")?;
+
+    let result = (|| {
+        for (name, source) in [
+            ("firecracker", format!("firecracker-{release}-{arch}")),
+            ("jailer", format!("jailer-{release}-{arch}")),
+        ] {
+            let source = open_extracted_regular_file(&extracted.join(source))?;
+            SetupTool::Install
+                .elevated()?
+                .args(["-m", "0755"])
+                .arg("/dev/stdin")
+                .arg(stage.join(name))
+                .run_bounded_with_file(source, SETUP_TOOL_DEADLINE)
+                .with_context(|| format!("Failed to stage managed {name}"))?;
+        }
+        SetupTool::Chmod
+            .elevated()?
+            .arg("0755")
+            .arg(&stage)
+            .run_bounded(SETUP_TOOL_DEADLINE)
+            .context("Failed to make Firecracker staging directory readable")?;
+        crate::firecracker_install::verify_pair_at(&stage)
+            .context("Staged Firecracker/jailer pair is not trusted")?;
+        let destination = crate::firecracker_install::release_dir();
+        let publish = SetupTool::Mv
+            .elevated()?
+            .args(["-T", "--"])
+            .arg(&stage)
+            .arg(&destination)
+            .run_bounded(SETUP_TOOL_DEADLINE);
+        if let Err(error) = publish {
+            // A previous coop process may have exited while its privileged
+            // writer was still publishing. Its rename can win this race after
+            // our parent-only lock was acquired. Accept only the verified pair.
+            crate::firecracker_install::verify_pair().with_context(|| {
+                format!("Failed to publish the managed Firecracker/jailer pair: {error:#}")
+            })?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })();
+    if stage.exists() {
+        let cleanup = SetupTool::Rm
+            .elevated()?
+            .args(["-rf", "--"])
+            .arg(&stage)
+            .run_bounded(SETUP_TOOL_DEADLINE);
+        if let Err(error) = cleanup {
+            return Err(error).context("Failed to remove incomplete Firecracker staging directory");
+        }
+    }
+    result
+}
+
+fn cleanup_stale_managed_firecracker_staging(
+    root: &Path,
+    policy: &crate::host_tool::TrustedToolPolicy,
+) -> Result<()> {
+    let safe_age = SETUP_TOOL_DEADLINE + Duration::from_secs(60);
+    for entry in fs::read_dir(root).context("Cannot inspect managed Firecracker staging")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(suffix) = name.strip_prefix(".coop-firecracker-stage-") else {
+            continue;
+        };
+        if suffix.len() != 6 || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_dir()
+            || !metadata
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age >= safe_age)
+        {
+            continue;
+        }
+        crate::host_tool::validate_trusted_path(&path, policy)
+            .map_err(anyhow::Error::msg)
+            .context("Stale Firecracker staging directory is not trusted")?;
+        SetupTool::Rm
+            .elevated()?
+            .args(["-rf", "--"])
+            .arg(&path)
+            .run_bounded(SETUP_TOOL_DEADLINE)
+            .context("Failed to remove stale Firecracker staging directory")?;
+    }
+    Ok(())
 }
 
 fn ensure_extracted_regular_file(path: &Path) -> Result<()> {
@@ -1932,6 +2214,25 @@ fn ensure_extracted_regular_file(path: &Path) -> Result<()> {
         bail!("Extracted Firecracker component is not a regular file");
     }
     Ok(())
+}
+
+fn open_extracted_regular_file(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "Cannot open extracted Firecracker component {}",
+                path.display()
+            )
+        })?;
+    if !file.metadata()?.is_file() {
+        bail!("Extracted Firecracker component is not a regular file");
+    }
+    Ok(file)
 }
 
 fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
@@ -1952,10 +2253,10 @@ fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
     step("Fetching guest kernel");
 
     let arch = Architecture::current()?;
-    let start = FcVersion::parse(discover_latest_fc_version()?.as_str())?;
+    let start = FcVersion::parse(crate::firecracker_install::RELEASE)?;
 
     eprintln!(
-        "  Looking for kernels in CI bucket (latest: {})...",
+        "  Looking for kernels in CI bucket (managed release: {})...",
         start.ci_dirname()
     );
 
@@ -2016,10 +2317,10 @@ fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
 
 fn discover_ci_rootfs() -> Result<String> {
     let arch = Architecture::current()?;
-    let start = FcVersion::parse(discover_latest_fc_version()?.as_str())?;
+    let start = FcVersion::parse(crate::firecracker_install::RELEASE)?;
 
     eprintln!(
-        "  Looking for rootfs in CI bucket (latest: {})...",
+        "  Looking for rootfs in CI bucket (managed release: {})...",
         start.ci_dirname()
     );
 
@@ -2294,6 +2595,7 @@ fn download_and_unpack_rootfs(cfg: &CoopConfig, rootfs_url: &str) -> Result<()> 
             if let Err(e) = SetupTool::Rm
                 .elevated()?
                 .arg("-rf")
+                .arg("--")
                 .arg(&unpack_dir)
                 .run_bounded(SETUP_TOOL_DEADLINE)
             {
@@ -2377,9 +2679,10 @@ fn install_guest_packages(
     image_path: &Path,
     script: &str,
     guest_user: &GuestUser,
+    agents: &crate::agents::AgentSet,
     builder_timeout: Option<Duration>,
 ) -> Result<()> {
-    eprintln!("  Installing guest packages (Docker, Claude Code, Codex, Grok Build, omp, pi)...");
+    eprintln!("  Installing guest packages (Docker and selected coding agents)...");
     eprintln!("  This requires sudo and may take several minutes.");
 
     let template_str = image_path.display().to_string();
@@ -2402,7 +2705,7 @@ fn install_guest_packages(
         .run_bounded(host_deadline)
         .context("Guest package installation failed")?;
 
-    verify_chroot_binaries(&mount_str, guest_user)?;
+    verify_chroot_binaries(&mount_str, guest_user, agents)?;
 
     guard.finish()
 }
@@ -2418,9 +2721,14 @@ fn chroot_host_deadline(builder_timeout: Option<Duration>) -> Duration {
 /// Runs `test -x` inside the chroot so absolute symlink targets resolve against
 /// the guest root. Checking from the host with either `exists` or `lstat` would
 /// respectively reject valid absolute guest symlinks or accept dangling ones.
-fn verify_chroot_binaries(mount_str: &str, guest_user: &GuestUser) -> Result<()> {
-    crate::guest::verify_required_binaries(
+fn verify_chroot_binaries(
+    mount_str: &str,
+    guest_user: &GuestUser,
+    agents: &crate::agents::AgentSet,
+) -> Result<()> {
+    crate::guest::verify_required_binaries_for_agents(
         guest_user,
+        agents,
         "install script",
         |path| {
             let path = path.to_string();
@@ -2572,6 +2880,7 @@ fn curl_exit_hint(code: Option<i32>) -> &'static str {
         Some(7) => "could not connect to the download host or proxy",
         Some(22) => "the server returned an HTTP error",
         Some(35) => "the TLS connection failed",
+        Some(63) => "the download exceeded its size limit",
         Some(60 | 77) => "the certificate trust configuration failed",
         _ => "check the host network and certificate configuration",
     }
@@ -2601,32 +2910,6 @@ pub fn utc_timestamp() -> String {
         tm.tm_min,
         tm.tm_sec
     )
-}
-
-fn discover_latest_fc_version() -> Result<FirecrackerRelease> {
-    let output = curl_output(
-        &SetupTool::Curl.command()?.args([
-            "-fsSLI",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{url_effective}",
-            &format!("{GH_RELEASES}/latest"),
-        ]),
-        Duration::from_secs(60),
-        16 * 1024,
-    )
-    .context("Failed to discover latest Firecracker version")?;
-
-    let url = String::from_utf8_lossy(&output.stdout);
-    let version = url
-        .trim()
-        .rsplit('/')
-        .next()
-        .context("Could not parse version from redirect URL")?
-        .to_string();
-
-    FirecrackerRelease::parse(&version)
 }
 
 /// Stable release tag safe to use in a URL segment and host filename.
@@ -2819,6 +3102,7 @@ mod tests {
         SetupOptions {
             skip_confirm: true,
             rebuild: false,
+            agents: None,
             profiles: Vec::new(),
             extra_packages: extra_packages
                 .iter()
@@ -3046,7 +3330,66 @@ mod tests {
         let install = script.find("Installing core tools").unwrap();
         let locale = script.find("locale-gen en_US.UTF-8").unwrap();
         assert!(install < locale, "locale-gen needs the locales package");
-        assert!(BASE_PACKAGES.contains(&"locales"));
+        assert!(crate::guest::BASE_PACKAGES.contains(&"locales"));
+    }
+
+    #[test]
+    fn codex_only_recipe_excludes_other_installers() {
+        let agents = crate::agents::AgentSet::new(vec![crate::agents::AgentId::Codex]).unwrap();
+        let script = compose_recipe_for_agents(&[], &[], &GuestUser::default(), &agents);
+        assert!(script.contains(crate::guest::SCRIPT_CODEX));
+        assert!(script.contains(crate::guest::SCRIPT_CODEX_ACCOUNT));
+        assert!(!script.contains(crate::guest::SCRIPT_CLAUDE_CODE));
+        assert!(!script.contains(crate::guest::SCRIPT_GROK));
+        assert!(!script.contains(crate::guest::SCRIPT_OMP));
+        assert!(!script.contains(crate::guest::SCRIPT_PI));
+        assert!(script.contains("COOP_HAS_CLAUDE=0"));
+        assert!(script.contains("COOP_HAS_CODEX=1"));
+        assert!(script.contains("COOP_HAS_GROK=0"));
+    }
+
+    #[test]
+    fn setup_preserves_existing_agent_set_and_rejects_implicit_changes() {
+        use crate::agents::{AgentId, AgentSet};
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let image = ImageName::new("codex-only").unwrap();
+        crate::fs_util::private_dir(&cfg.image_dir(&image)).unwrap();
+        std::fs::write(cfg.template_path_for(&image), b"disk").unwrap();
+        let mut metadata: TemplateConfig = serde_json::from_value(serde_json::json!({
+            "version": TEMPLATE_VERSION,
+            "created": "2026-01-01T00:00:00Z",
+            "install_script_hash": Sha256Hash::of("fixture"),
+            "profiles": [],
+            "extra_packages": [],
+            "post_install_hash": null,
+        }))
+        .unwrap();
+        metadata.agents = AgentSet::new(vec![AgentId::Codex]).unwrap();
+        metadata.save_for(&cfg, &image).unwrap();
+        assert_eq!(
+            resolve_image_agents(&cfg, &image, true, None, false).unwrap(),
+            metadata.agents
+        );
+
+        let claude = AgentSet::new(vec![AgentId::Claude]).unwrap();
+        let error = resolve_image_agents(&cfg, &image, true, Some(&claude), false).unwrap_err();
+        assert!(error.to_string().contains("--rebuild"));
+        assert_eq!(
+            resolve_image_agents(&cfg, &image, true, Some(&claude), true).unwrap(),
+            claude
+        );
+        assert_eq!(
+            resolve_image_agents(&cfg, &image, false, None, false).unwrap(),
+            AgentSet::default(),
+            "metadata without a disk is not an existing image"
+        );
+        std::fs::remove_file(cfg.template_config_path_for(&image)).unwrap();
+        assert!(resolve_image_agents(&cfg, &image, true, None, false).is_err());
     }
 
     #[test]
@@ -3140,6 +3483,7 @@ mod tests {
         let hash = Sha256Hash::of("matching recipe");
         let metadata = TemplateConfig {
             version: TEMPLATE_VERSION,
+            agents: crate::agents::AgentSet::default(),
             created: "2026-01-01T00:00:00Z".to_string(),
             install_script_hash: hash,
             profiles: Vec::new(),
@@ -3257,15 +3601,15 @@ mod tests {
         }"#;
         let mut tc: TemplateConfig = serde_json::from_str(json).unwrap();
         let agents = [
-            (AgentKind::Claude, "claude", "marketplaces", "plugins"),
+            (AgentId::Claude, "claude", "marketplaces", "plugins"),
             (
-                AgentKind::Codex,
+                AgentId::Codex,
                 "codex",
                 "codex_marketplaces",
                 "codex_plugins",
             ),
-            (AgentKind::Grok, "grok", "grok_marketplaces", "grok_plugins"),
-            (AgentKind::Omp, "omp", "omp_marketplaces", "omp_plugins"),
+            (AgentId::Grok, "grok", "grok_marketplaces", "grok_plugins"),
+            (AgentId::Omp, "omp", "omp_marketplaces", "omp_plugins"),
         ];
         for (agent, name, _, _) in agents {
             tc.set_baked(
@@ -3287,11 +3631,11 @@ mod tests {
             );
         }
 
-        tc.set_baked(AgentKind::Pi, (Vec::new(), vec!["npm:pi-pkg".to_string()]));
+        tc.set_baked(AgentId::Pi, (Vec::new(), vec!["npm:pi-pkg".to_string()]));
         let saved = serde_json::to_value(&tc).unwrap();
         assert_eq!(saved["pi_packages"], serde_json::json!(["npm:pi-pkg"]));
         assert_eq!(
-            tc.baked(AgentKind::Pi),
+            tc.baked(AgentId::Pi),
             (&[][..], &["npm:pi-pkg".to_string()][..])
         );
     }
@@ -3521,6 +3865,8 @@ mod tests {
                 SetupTool::Unsquashfs,
                 SetupTool::SshKeygen,
                 SetupTool::Mkdir,
+                SetupTool::Install,
+                SetupTool::Mv,
                 SetupTool::Tee,
                 SetupTool::Chroot,
                 SetupTool::Rmdir,
@@ -3531,6 +3877,18 @@ mod tests {
         );
         assert!(!BOOTSTRAP_TOOLS.contains(&SetupTool::Unsquashfs));
         assert!(IMAGE_TOOLS.contains(&SetupTool::Unsquashfs));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_rejects_custom_vmm_before_host_tool_preflight() {
+        let cfg = CoopConfig {
+            firecracker_bin: crate::config::ConfigPath::new("/tmp/custom-vmm"),
+            ..CoopConfig::default()
+        };
+        let error = preflight_bootstrap(&cfg).unwrap_err().to_string();
+        assert!(error.contains("Custom firecracker_bin"));
+        assert!(error.contains("Remove that override"));
     }
 
     #[test]
@@ -3630,24 +3988,33 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_firecracker_install_retries_non_executable_file_and_rejects_symlink() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
+    fn extracted_release_rejects_symlink_components() {
+        use std::os::unix::fs::symlink;
 
         let fixture = crate::host_tool::trusted_test_tempdir();
         let binary = fixture.path().join("firecracker");
-        assert!(!existing_firecracker_ready(&binary).unwrap());
         fs::write(&binary, "fixture").unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!existing_firecracker_ready(&binary).unwrap());
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(existing_firecracker_ready(&binary).unwrap());
-
         let link = fixture.path().join("firecracker-link");
         symlink(&binary, &link).unwrap();
-        let error = existing_firecracker_ready(&link).unwrap_err().to_string();
-        assert!(error.contains("not a regular file"), "{error}");
         assert!(ensure_extracted_regular_file(&binary).is_ok());
         assert!(ensure_extracted_regular_file(&link).is_err());
+        assert!(open_extracted_regular_file(&binary).is_ok());
+        assert!(open_extracted_regular_file(&link).is_err());
+    }
+
+    #[test]
+    fn archive_verification_rejects_oversized_input_before_digest_match() {
+        let fixture = crate::test_support::private_tempdir().unwrap();
+        let tarball = fixture.path().join("release.tgz");
+        fs::write(&tarball, b"123456789").unwrap();
+        let expected = Sha256Hash::of(b"123456789");
+        assert!(verify_firecracker_archive(&tarball, expected, 9).is_ok());
+        assert!(
+            verify_firecracker_archive(&tarball, expected, 8)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds the download size limit")
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -3662,7 +4029,11 @@ mod tests {
         let latest = FirecrackerRelease::parse("v1.2.3").unwrap();
         let arch = Architecture::current().unwrap();
         fs::write(&tarball, "truncated archive").unwrap();
-        assert!(extract_firecracker_archive(&tarball, &data_dir, &latest, arch).is_err());
+        let truncated_hash = Sha256Hash::of(fs::read(&tarball).unwrap());
+        assert!(
+            extract_firecracker_archive(&tarball, &data_dir, &latest, arch, truncated_hash)
+                .is_err()
+        );
         assert!(!data_dir.join("firecracker").exists());
 
         let release = format!("release-{latest}-{arch}");
@@ -3670,31 +4041,52 @@ mod tests {
         fs::create_dir(&source).unwrap();
         let binary_name = format!("firecracker-{latest}-{arch}");
         fs::write(source.join(&binary_name), "binary witness").unwrap();
+        let archive = |tarball: &Path| {
+            let output = Command::new("/usr/bin/tar")
+                .arg("-czf")
+                .arg(tarball)
+                .arg("-C")
+                .arg(fixture.path())
+                .arg(&release)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        archive(&tarball);
+        let vmm_only_hash = Sha256Hash::of(fs::read(&tarball).unwrap());
+        assert!(
+            extract_firecracker_archive(&tarball, &data_dir, &latest, arch, vmm_only_hash).is_err()
+        );
+        assert!(!data_dir.join("firecracker").exists());
+
         fs::write(
             source.join(format!("jailer-{latest}-{arch}")),
             "jailer witness",
         )
         .unwrap();
-        let output = Command::new("/usr/bin/tar")
-            .arg("-czf")
-            .arg(&tarball)
-            .arg("-C")
-            .arg(fixture.path())
-            .arg(&release)
-            .output()
-            .unwrap();
+        archive(&tarball);
+        let archive_hash = Sha256Hash::of(fs::read(&tarball).unwrap());
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            extract_firecracker_archive(&tarball, &data_dir, &latest, arch, vmm_only_hash).is_err()
         );
-        extract_firecracker_archive(&tarball, &data_dir, &latest, arch).unwrap();
-        let published = data_dir.join("firecracker");
-        assert_eq!(fs::read(&published).unwrap(), b"binary witness");
+        assert!(!data_dir.join("firecracker").exists());
+        let extracted =
+            extract_firecracker_archive(&tarball, &data_dir, &latest, arch, archive_hash).unwrap();
+        let staged_vmm = extracted.path().join(&binary_name);
+        assert_eq!(fs::read(&staged_vmm).unwrap(), b"binary witness");
+        assert_eq!(
+            fs::read(extracted.path().join(format!("jailer-{latest}-{arch}"))).unwrap(),
+            b"jailer witness"
+        );
         assert_ne!(
-            fs::metadata(&published).unwrap().permissions().mode() & 0o111,
+            fs::metadata(&staged_vmm).unwrap().permissions().mode() & 0o111,
             0
         );
+        assert!(!data_dir.join("firecracker").exists());
     }
 
     #[test]
@@ -4030,44 +4422,44 @@ mod tests {
     }
 
     #[test]
-    fn hosts_with_hostname_replaces_stale_guest_alias() {
+    fn hosts_with_hostname_replaces_legacy_guest_alias() {
         let existing = "127.0.0.1 localhost\n127.0.1.1 claude-vm\n::1 localhost\n";
         assert_eq!(
-            hosts_with_hostname(existing, "claude-auditor-1"),
-            "127.0.0.1 localhost\n127.0.1.1 claude-auditor-1\n::1 localhost\n"
+            hosts_with_hostname(existing, "coop-auditor-1"),
+            "127.0.0.1 localhost\n127.0.1.1 coop-auditor-1\n::1 localhost\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_adds_missing_guest_alias() {
         assert_eq!(
-            hosts_with_hostname("127.0.0.1 localhost\n", "claude-auditor-1"),
-            "127.0.0.1 localhost\n127.0.1.1 claude-auditor-1\n"
+            hosts_with_hostname("127.0.0.1 localhost\n", "coop-auditor-1"),
+            "127.0.0.1 localhost\n127.0.1.1 coop-auditor-1\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_replaces_the_whole_matched_line() {
         assert_eq!(
-            hosts_with_hostname("127.0.1.1 claude-vm claude-vm.local # old\n", "claude-a"),
-            "127.0.1.1 claude-a\n"
+            hosts_with_hostname("127.0.1.1 coop-vm coop-vm.local # old\n", "coop-a"),
+            "127.0.1.1 coop-a\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_collapses_duplicate_aliases() {
-        let existing = "127.0.1.1 claude-vm\n127.0.0.1 localhost\n127.0.1.1 claude-vm\n";
+        let existing = "127.0.1.1 coop-vm\n127.0.0.1 localhost\n127.0.1.1 coop-vm\n";
         assert_eq!(
-            hosts_with_hostname(existing, "claude-a"),
-            "127.0.1.1 claude-a\n127.0.0.1 localhost\n"
+            hosts_with_hostname(existing, "coop-a"),
+            "127.0.1.1 coop-a\n127.0.0.1 localhost\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_normalizes_a_missing_trailing_newline() {
         assert_eq!(
-            hosts_with_hostname("127.0.0.1 localhost", "claude-a"),
-            "127.0.0.1 localhost\n127.0.1.1 claude-a\n"
+            hosts_with_hostname("127.0.0.1 localhost", "coop-a"),
+            "127.0.0.1 localhost\n127.0.1.1 coop-a\n"
         );
     }
 
@@ -4075,24 +4467,24 @@ mod tests {
     /// to be a usable hosts file — not one holding only the guest alias.
     #[test]
     fn hosts_with_hostname_synthesizes_a_default_from_blank_input() {
-        let expected = "127.0.0.1 localhost\n127.0.1.1 claude-a\n";
-        assert_eq!(hosts_with_hostname("", "claude-a"), expected);
-        assert_eq!(hosts_with_hostname(" \n\n", "claude-a"), expected);
+        let expected = "127.0.0.1 localhost\n127.0.1.1 coop-a\n";
+        assert_eq!(hosts_with_hostname("", "coop-a"), expected);
+        assert_eq!(hosts_with_hostname(" \n\n", "coop-a"), expected);
     }
 
     #[test]
     fn hosts_with_hostname_preserves_comments_and_blank_lines() {
         let existing = "# managed by post-install\n\n10.0.0.5 registry.internal\n127.0.1.1 old\n";
         assert_eq!(
-            hosts_with_hostname(existing, "claude-a"),
-            "# managed by post-install\n\n10.0.0.5 registry.internal\n127.0.1.1 claude-a\n"
+            hosts_with_hostname(existing, "coop-a"),
+            "# managed by post-install\n\n10.0.0.5 registry.internal\n127.0.1.1 coop-a\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_is_idempotent() {
-        let once = hosts_with_hostname("127.0.0.1 localhost\n127.0.1.1 claude-vm\n", "claude-a");
-        assert_eq!(hosts_with_hostname(&once, "claude-a"), once);
+        let once = hosts_with_hostname("127.0.0.1 localhost\n127.0.1.1 coop-vm\n", "coop-a");
+        assert_eq!(hosts_with_hostname(&once, "coop-a"), once);
     }
 
     #[cfg(target_os = "linux")]
@@ -4108,10 +4500,10 @@ mod tests {
         fs::set_permissions(etc.join("hosts"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::hard_link(etc.join("hosts"), root.path().join("original")).unwrap();
 
-        patch_guest_hosts(root.path(), "claude-a").unwrap();
+        patch_guest_hosts(root.path(), "coop-a").unwrap();
         assert_eq!(
             fs::read_to_string(etc.join("hosts")).unwrap(),
-            "127.0.0.1 localhost\n127.0.1.1 claude-a\n10.0.0.5 registry\n"
+            "127.0.0.1 localhost\n127.0.1.1 coop-a\n10.0.0.5 registry\n"
         );
         assert_eq!(
             fs::metadata(etc.join("hosts"))
@@ -4151,11 +4543,11 @@ mod tests {
         symlink(&sentinel, etc.join("hostname")).unwrap();
         symlink(&sentinel, etc.join("systemd/network/10-eth0.network")).unwrap();
 
-        patch_guest_network_files(root.path(), "claude-a", "172.16.0.2".parse().unwrap()).unwrap();
+        patch_guest_network_files(root.path(), "coop-a", "172.16.0.2".parse().unwrap()).unwrap();
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
         assert_eq!(
             fs::read_to_string(etc.join("hostname")).unwrap(),
-            "claude-a\n"
+            "coop-a\n"
         );
         assert!(
             fs::read_to_string(etc.join("systemd/network/10-eth0.network"))
@@ -4165,7 +4557,7 @@ mod tests {
         assert!(
             fs::read_to_string(etc.join("hosts"))
                 .unwrap()
-                .contains("127.0.1.1 claude-a")
+                .contains("127.0.1.1 coop-a")
         );
     }
 
@@ -4316,7 +4708,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            patch_guest_network_files(root.path(), "claude-a", "172.16.0.2".parse().unwrap())
+            patch_guest_network_files(root.path(), "coop-a", "172.16.0.2".parse().unwrap())
                 .is_err()
         );
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
@@ -4347,11 +4739,11 @@ mod tests {
                 "non-utf8" => fs::write(&hosts, [0xff]).unwrap(),
                 _ => {}
             }
-            patch_guest_hosts(root.path(), "claude-a").unwrap();
+            patch_guest_hosts(root.path(), "coop-a").unwrap();
             assert!(fs::symlink_metadata(&hosts).unwrap().is_file(), "{kind}");
             assert_eq!(
                 fs::read_to_string(&hosts).unwrap(),
-                "127.0.0.1 localhost\n127.0.1.1 claude-a\n",
+                "127.0.0.1 localhost\n127.0.1.1 coop-a\n",
                 "{kind}"
             );
             assert_eq!(
@@ -4371,12 +4763,12 @@ mod tests {
         let root = crate::test_support::private_tempdir().unwrap();
         let other = crate::test_support::private_tempdir().unwrap();
         symlink(other.path(), root.path().join("etc")).unwrap();
-        assert!(patch_guest_hosts(root.path(), "claude-a").is_err());
+        assert!(patch_guest_hosts(root.path(), "coop-a").is_err());
         assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
 
         fs::remove_file(root.path().join("etc")).unwrap();
         fs::create_dir_all(root.path().join("etc/hosts")).unwrap();
-        assert!(patch_guest_hosts(root.path(), "claude-a").is_err());
+        assert!(patch_guest_hosts(root.path(), "coop-a").is_err());
         assert_eq!(fs::read_dir(root.path().join("etc")).unwrap().count(), 1);
     }
 
@@ -4388,29 +4780,28 @@ mod tests {
     fn guest_hostname_prefixes_the_instance_name() {
         assert_eq!(
             guest_hostname(&instance_name("auditor-1")),
-            "claude-auditor-1"
+            "coop-auditor-1"
         );
-    }
-
-    /// Asserted against literals, not `MAX_GUEST_HOSTNAME_LEN` — comparing the
-    /// output length to the constant that produced it passes for any bound.
-    #[test]
-    fn guest_hostname_clamps_the_longest_instance_name() {
-        let longest = instance_name(&"n".repeat(64));
         assert_eq!(
-            guest_hostname(&longest),
-            format!("claude-{}", "n".repeat(56))
+            guest_hostname(&instance_name("Dev-Box-01")),
+            "coop-Dev-Box-01"
         );
     }
 
-    /// The exact-fit boundary: 56 characters is the longest name that survives
-    /// the clamp untouched, so this pins which names the fix still reaches.
+    #[test]
+    fn guest_hostname_preserves_the_longest_instance_name() {
+        let longest = instance_name(&"n".repeat(58));
+        assert_eq!(guest_hostname(&longest), format!("coop-{}", "n".repeat(58)));
+    }
+
+    /// The exact-fit boundary pins the guest hostname length independently of
+    /// the constant used by production code.
     #[test]
     fn guest_hostname_leaves_an_exactly_fitting_name_intact() {
-        let name = "n".repeat(56);
+        let name = "n".repeat(58);
         assert_eq!(
             guest_hostname(&instance_name(&name)),
-            format!("claude-{name}")
+            format!("coop-{name}")
         );
         assert_eq!(guest_hostname(&instance_name(&name)).len(), 63);
     }

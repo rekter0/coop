@@ -9,15 +9,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::agents::{AgentId, AgentSet};
 use anyhow::{Context, Result, bail};
 
-use crate::agents::AgentKind;
 use crate::backend::{Hostname, LogMode, SshTarget, SshUser};
 use crate::config::{CoopConfig, GiB, ImageName, Instance, InstanceName, MiB, ReadonlyMount};
 use crate::fs_util::{PrivateDir, PrivateEntryType};
 use crate::guest::{
-    BASE_PACKAGES, DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_DOCKER_REPO,
-    SCRIPT_GH_REPO, SCRIPT_LOCALE,
+    DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO,
+    SCRIPT_LOCALE,
 };
 use crate::remote_command::RemoteCommand;
 use crate::setup::{SetupOptions, TEMPLATE_VERSION, TemplateConfig, utc_timestamp};
@@ -35,6 +35,7 @@ pub const HOST_GATEWAY: &str = "host.lima.internal";
 
 /// Run first-time setup for Lima backend.
 pub fn setup(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
+    crate::setup::preflight_setup_agent_selection(cfg, opts)?;
     crate::fs_util::private_dir(&cfg.data_dir).context("Failed to create data directory")?;
 
     let image = &opts.image;
@@ -43,13 +44,21 @@ pub fn setup(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
         crate::setup::validate_image_publication(cfg, image)?;
     }
 
+    let base_img = cfg.lima_base_path(image);
+    let agents = crate::setup::resolve_image_agents(
+        cfg,
+        image,
+        base_img.exists(),
+        opts.agents.as_ref(),
+        opts.rebuild,
+    )?;
+    let (profiles, _) = crate::setup::resolve_template_config(cfg, opts)?;
+    crate::setup::report_skipped_claude_profile_plugins(image, &profiles, &agents);
     check_requirements()?;
     ensure_ssh_key(cfg)?;
-
-    let base_img = cfg.lima_base_path(image);
     if base_img.exists()
         && !opts.rebuild
-        && !needs_rebuild(cfg, image, &opts.profiles, &opts.guest_user)
+        && !needs_rebuild_for_agents(cfg, image, &profiles, &opts.guest_user, &agents)
     {
         eprintln!(
             "\n=> Golden image '{image}': up to date ({})",
@@ -62,8 +71,9 @@ pub fn setup(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
         build_golden_image(
             cfg,
             image,
-            &opts.profiles,
+            &profiles,
             &opts.guest_user,
+            &agents,
             opts.builder_timeout,
         )?;
     }
@@ -83,6 +93,7 @@ pub fn create_and_start(
     disk_gib: Option<crate::config::GiB>,
     mounts: &[crate::config::Mount],
 ) -> Result<()> {
+    check_requested_mounts(cfg, mounts)?;
     let name = lima_name(inst);
     seal_instance_storage(&lima_home()?.join(&name))?;
     crate::private_storage::prepare_directory(&cfg.image_dir(&inst.image))?;
@@ -141,6 +152,7 @@ pub fn create_and_start(
     tracing::info!("Creating Lima instance '{name}'");
 
     let mem_gib = cfg.vm.mem_size_mib.get().as_gib_f64();
+    check_writable_mounts(cfg, mounts)?;
     let mut child = headless_limactl_start()?
         .arg(&effective_template)
         .arg(format!("--name={name}"))
@@ -152,7 +164,7 @@ pub fn create_and_start(
         .spawn()
         .context("Failed to spawn limactl start")?;
 
-    let guest_user = crate::backend::persisted_guest_user(cfg, &inst.image);
+    let guest_user = crate::backend::persisted_instance_guest_user(cfg, inst)?;
     if let Err(e) = wait_for_lima_ssh(
         &inst.name,
         &mut child,
@@ -236,6 +248,7 @@ pub fn start_existing(cfg: &CoopConfig, inst: &Instance) -> Result<()> {
 
     tracing::info!("Restarting stopped Lima instance '{name}'");
 
+    check_writable_mounts(cfg, &[])?;
     let mut child = headless_limactl_start()?
         .arg(&name)
         .stdout(Stdio::null())
@@ -243,7 +256,7 @@ pub fn start_existing(cfg: &CoopConfig, inst: &Instance) -> Result<()> {
         .spawn()
         .context("Failed to spawn limactl start")?;
 
-    let guest_user = crate::backend::persisted_guest_user(cfg, &inst.image);
+    let guest_user = crate::backend::persisted_instance_guest_user(cfg, inst)?;
     if let Err(e) = wait_for_lima_ssh(
         &inst.name,
         &mut child,
@@ -835,10 +848,23 @@ fn parse_completion_instance_names(output: &str) -> Result<CompletionInstanceNam
     Ok(names)
 }
 
-/// Get a human-readable status string.
-pub fn status(cfg: &CoopConfig, inst: &Instance) -> Result<String> {
-    let info = limactl_info(&inst.name)?;
+/// Probe and report named status from the same Lima inventory entry.
+pub(crate) fn status_named(cfg: &CoopConfig, inst: &Instance) -> Result<Option<String>> {
+    let Some(info) = limactl_list_entry_optional(&lima_name(inst))? else {
+        bail!("Lima instance '{}' is absent", inst.name);
+    };
+    let Some(target) = running_ssh_target_from_info(cfg, inst, &info)? else {
+        return Ok(None);
+    };
+    Ok(Some(status_from_info(cfg, inst, &info, &target)))
+}
 
+fn status_from_info(
+    cfg: &CoopConfig,
+    inst: &Instance,
+    info: &serde_json::Value,
+    target: &SshTarget,
+) -> String {
     let state = LimaState::from_status_str(info["status"].as_str().unwrap_or("Unknown"));
     let arch = info["arch"].as_str().unwrap_or("unknown");
     let cpus = info["cpus"].as_u64().unwrap_or(0);
@@ -862,15 +888,12 @@ pub fn status(cfg: &CoopConfig, inst: &Instance) -> Result<String> {
         cfg.ssh_key_path().display(),
     );
 
-    if matches!(state, LimaState::Running)
-        && let Ok(target) = ssh_target(cfg, inst)
-        && let Some(usage) = crate::backend::query_resource_usage(&target)
-    {
+    if let Some(usage) = crate::backend::query_resource_usage(target) {
         use std::fmt::Write as _;
         let _ = write!(out, "\n  {usage}");
     }
 
-    Ok(out)
+    out
 }
 
 /// Stream Lima instance logs.
@@ -959,11 +982,70 @@ pub(crate) fn running_ssh_target(cfg: &CoopConfig, inst: &Instance) -> Result<Op
     let Some(info) = limactl_list_entry_optional(&lima_name(inst))? else {
         bail!("Lima instance '{}' is absent", inst.name);
     };
+    running_ssh_target_from_info(cfg, inst, &info)
+}
+
+/// Resolve an unnamed status report from one Lima inventory. The first entry
+/// for each instance wins, matching the single-instance lookup.
+pub(crate) fn visit_running_ssh_targets(
+    cfg: &CoopConfig,
+    instances: &[Instance],
+    visit: &mut dyn FnMut(usize, Option<SshTarget>) -> Result<()>,
+) -> Result<()> {
+    let Some(first) = instances.first() else {
+        return Ok(());
+    };
+    let home = lima_home()?;
+    seal_instance_storage(&home.join(lima_name(first)))?;
+
+    let names: std::collections::HashSet<_> = instances.iter().map(lima_name).collect();
+    let output = limactl_list_output()?;
+    let mut entries = std::collections::HashMap::new();
+    let mut parse_error = None;
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        if entries.len() == names.len() {
+            break;
+        }
+        let info: serde_json::Value = match serde_json::from_str(line) {
+            Ok(info) => info,
+            Err(error) => {
+                parse_error = Some(
+                    anyhow::Error::new(error)
+                        .context(format!("Failed to parse limactl JSON output: {line}")),
+                );
+                break;
+            }
+        };
+        if let Some(name) = info["name"].as_str().filter(|name| names.contains(*name)) {
+            entries.entry(name.to_owned()).or_insert(info);
+        }
+    }
+
+    for (index, inst) in instances.iter().enumerate() {
+        if index != 0 {
+            seal_instance_storage(&home.join(lima_name(inst)))?;
+        }
+        let Some(info) = entries.get(&lima_name(inst)) else {
+            if let Some(error) = parse_error {
+                return Err(error);
+            }
+            bail!("Lima instance '{}' is absent", inst.name);
+        };
+        visit(index, running_ssh_target_from_info(cfg, inst, info)?)?;
+    }
+    Ok(())
+}
+
+fn running_ssh_target_from_info(
+    cfg: &CoopConfig,
+    inst: &Instance,
+    info: &serde_json::Value,
+) -> Result<Option<SshTarget>> {
     let status = info["status"]
         .as_str()
         .context("Lima status is missing or invalid")?;
     match LimaState::from_status_str(status) {
-        LimaState::Running => ssh_target_from_info(cfg, inst, &info).map(Some),
+        LimaState::Running => ssh_target_from_info(cfg, inst, info).map(Some),
         LimaState::Stopped => Ok(None),
         state => bail!(
             "Lima instance '{}' is {state}; running state is unknown",
@@ -983,7 +1065,7 @@ fn ssh_target_from_info(
     let port = u16::try_from(port).context("SSH port out of range")?;
     let port = std::num::NonZeroU16::new(port).context("Lima SSH port is 0")?;
 
-    let guest_user = crate::backend::persisted_guest_user(cfg, &inst.image);
+    let guest_user = crate::backend::persisted_instance_guest_user(cfg, inst)?;
 
     Ok(SshTarget::tcp(
         Hostname::new("127.0.0.1")?,
@@ -1047,14 +1129,24 @@ fn ensure_ssh_key(cfg: &CoopConfig) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn provision_script_hash(
     cfg: &CoopConfig,
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
 ) -> Sha256Hash {
+    provision_script_hash_for_agents(cfg, profiles, guest_user, &AgentSet::default())
+}
+
+fn provision_script_hash_for_agents(
+    cfg: &CoopConfig,
+    profiles: &[ProfileDef],
+    guest_user: &GuestUser,
+    agents: &AgentSet,
+) -> Sha256Hash {
     let pubkey_path = cfg.ssh_key_path().with_extension("pub");
     let pubkey = read_public_key(&pubkey_path).unwrap_or_default();
-    let script = compose_provision_script(pubkey.trim(), profiles, guest_user);
+    let script = compose_provision_script_for_agents(pubkey.trim(), profiles, guest_user, agents);
     Sha256Hash::of(&script)
 }
 
@@ -1073,19 +1165,30 @@ fn read_public_key(path: &Path) -> Result<String> {
 /// image), the provision-script hash has changed, the persisted guest
 /// user differs from the requested one, or the baked marketplace/plugin
 /// lists have changed.
+#[cfg(test)]
 fn needs_rebuild(
     cfg: &CoopConfig,
     image: &ImageName,
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
 ) -> bool {
-    let current_hash = provision_script_hash(cfg, profiles, guest_user);
+    needs_rebuild_for_agents(cfg, image, profiles, guest_user, &AgentSet::default())
+}
+
+fn needs_rebuild_for_agents(
+    cfg: &CoopConfig,
+    image: &ImageName,
+    profiles: &[ProfileDef],
+    guest_user: &GuestUser,
+    agents: &AgentSet,
+) -> bool {
+    let current_hash = provision_script_hash_for_agents(cfg, profiles, guest_user, agents);
     let Ok(existing) = TemplateConfig::load_for(cfg, image) else {
         tracing::info!("Template config missing — treating golden image as stale");
         return true;
     };
 
-    if existing.install_script_hash != current_hash {
+    if existing.install_script_hash != current_hash || &existing.agents != agents {
         return true;
     }
 
@@ -1097,8 +1200,13 @@ fn needs_rebuild(
         return true;
     }
 
-    AgentKind::ALL.into_iter().any(|agent| {
-        let (wanted_marketplaces, wanted_plugins) = agent.baked_lists(cfg, profiles);
+    // An omitted agent bakes nothing; a stale record of its lists is a change.
+    AgentId::ALL.into_iter().any(|agent| {
+        let (wanted_marketplaces, wanted_plugins) = if agents.contains(agent) {
+            agent.baked_lists(cfg, profiles)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         existing.baked(agent) != (wanted_marketplaces.as_slice(), wanted_plugins.as_slice())
     })
 }
@@ -1108,6 +1216,7 @@ fn build_golden_image(
     image: &ImageName,
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
+    agents: &AgentSet,
     builder_timeout: Option<Duration>,
 ) -> Result<()> {
     eprintln!(
@@ -1150,6 +1259,7 @@ fn build_golden_image(
         pubkey.trim(),
         profiles,
         guest_user,
+        agents,
     )?;
 
     report_builder_inputs(profiles);
@@ -1161,6 +1271,7 @@ fn build_golden_image(
         &staging,
         &builder_template,
         guest_user,
+        agents,
         builder_timeout,
     );
 
@@ -1202,10 +1313,25 @@ fn build_golden_image(
     eprintln!("  Golden image: {} ({size_gib:.1} GiB)", base_img.display());
 
     // Write template config only after image swap succeeds
+    built_template_config(cfg, profiles, guest_user, agents, baked).save_for(cfg, image)?;
+
+    Ok(())
+}
+
+/// Metadata for a golden image just built with `baked` marketplace and
+/// plugin lists.
+fn built_template_config(
+    cfg: &CoopConfig,
+    profiles: &[ProfileDef],
+    guest_user: &GuestUser,
+    agents: &AgentSet,
+    baked: BakedLists,
+) -> TemplateConfig {
     let mut template_config = TemplateConfig {
         version: TEMPLATE_VERSION,
+        agents: agents.clone(),
         created: utc_timestamp(),
-        install_script_hash: provision_script_hash(cfg, profiles, guest_user),
+        install_script_hash: provision_script_hash_for_agents(cfg, profiles, guest_user, agents),
         profiles: profiles.iter().map(|p| p.name.clone()).collect(),
         extra_packages: Vec::new(),
         post_install_hash: None,
@@ -1224,9 +1350,7 @@ fn build_golden_image(
     for (agent, lists) in baked {
         template_config.set_baked(agent, lists);
     }
-    template_config.save_for(cfg, image)?;
-
-    Ok(())
+    template_config
 }
 
 fn publish_lima_disk(
@@ -1264,8 +1388,9 @@ fn write_builder_template(
     pubkey: &str,
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
+    agents: &AgentSet,
 ) -> Result<()> {
-    let script = compose_provision_script(pubkey, profiles, guest_user);
+    let script = compose_provision_script_for_agents(pubkey, profiles, guest_user, agents);
     let yaml = compose_template_yaml(cfg, &script)?;
     dir.write_atomic_private(
         path.file_name().context("Builder template has no name")?,
@@ -1283,9 +1408,11 @@ fn run_builder_vm(
     output_path: &std::path::Path,
     builder_template: &std::path::Path,
     guest_user: &GuestUser,
+    agents: &AgentSet,
     builder_timeout: Option<Duration>,
 ) -> Result<BakedLists> {
     eprintln!("  Starting builder VM and installing packages...");
+    check_writable_mounts(cfg, &[])?;
     let mut command = headless_limactl_start()?;
     if let Some(timeout) = builder_timeout {
         command
@@ -1312,12 +1439,12 @@ fn run_builder_vm(
     // Verify critical binaries are installed before extracting the
     // image. Cloud-init can report "done" even if individual install
     // steps failed silently (e.g. network timeout during download).
-    verify_builder_binaries(guest_user)?;
+    verify_builder_binaries(guest_user, agents)?;
 
     // Install marketplaces and plugins into the builder VM so they're
     // baked into the golden image. Runs after binary verification
     // (confirms claude CLI is installed) and before cloud-init clean.
-    let baked = install_builder_plugins(cfg, profiles, guest_user)?;
+    let baked = install_builder_plugins(cfg, profiles, guest_user, agents)?;
 
     // Clean cloud-init state so it re-runs on new instances
     eprintln!("  Preparing image for reuse...");
@@ -1404,7 +1531,7 @@ fn builder_ssh_target(cfg: &CoopConfig, guest_user: &GuestUser) -> Result<SshTar
 
 /// Per-agent marketplace/plugin lists baked into a golden image, recorded in
 /// `TemplateConfig` for staleness detection and the `FirstBoot` install delta.
-type BakedLists = Vec<(AgentKind, (Vec<String>, Vec<String>))>;
+type BakedLists = Vec<(AgentId, (Vec<String>, Vec<String>))>;
 
 /// Install every agent's marketplaces and plugins in the builder VM via
 /// SSH. Returns the lists that were installed (for recording in
@@ -1413,9 +1540,10 @@ fn install_builder_plugins(
     cfg: &CoopConfig,
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
+    agents: &AgentSet,
 ) -> Result<BakedLists> {
-    let baked: BakedLists = AgentKind::ALL
-        .into_iter()
+    let baked: BakedLists = agents
+        .iter()
         .map(|agent| (agent, agent.baked_lists(cfg, profiles)))
         .collect();
 
@@ -1636,9 +1764,10 @@ fn check_cloud_init_output(exit_code: Option<i32>, stdout: &str) -> Result<()> {
 /// Runs after cloud-init completes but before extracting the disk
 /// image. Catches silent install failures (e.g. network timeouts)
 /// that cloud-init doesn't flag as errors.
-fn verify_builder_binaries(guest_user: &GuestUser) -> Result<()> {
-    crate::guest::verify_required_binaries(
+fn verify_builder_binaries(guest_user: &GuestUser, agents: &AgentSet) -> Result<()> {
+    crate::guest::verify_required_binaries_for_agents(
         guest_user,
+        agents,
         "provision script",
         |path| {
             Ok(private_limactl()?
@@ -1918,10 +2047,20 @@ fn compose_template_yaml(cfg: &CoopConfig, provision_script: &str) -> Result<Str
     ))
 }
 
+#[cfg(test)]
 fn compose_provision_script(
     ssh_pubkey: &str,
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
+) -> String {
+    compose_provision_script_for_agents(ssh_pubkey, profiles, guest_user, &AgentSet::default())
+}
+
+fn compose_provision_script_for_agents(
+    ssh_pubkey: &str,
+    profiles: &[ProfileDef],
+    guest_user: &GuestUser,
+    agents: &AgentSet,
 ) -> String {
     let mut s = String::with_capacity(8192);
 
@@ -1966,7 +2105,7 @@ fn compose_provision_script(
     s.push_str("apt-get update -qq\n\n");
 
     // Combine all packages into a single install
-    let all_packages: Vec<&str> = BASE_PACKAGES
+    let all_packages: Vec<&str> = crate::guest::base_packages_for_agents(agents)
         .iter()
         .chain(GH_PACKAGES)
         .chain(DOCKER_PACKAGES)
@@ -1992,10 +2131,10 @@ fn compose_provision_script(
         }
     }
 
-    // Guest configuration configures the guest user — must come before claude-code install
-    s.push_str(&compose_lima_guest_config(ssh_pubkey, guest_user));
-    // Agent installers run as root and install for the guest user.
-    for agent in AgentKind::ALL {
+    // Guest configuration sets the user before selected installers run.
+    s.push_str(&compose_lima_guest_config(ssh_pubkey, guest_user, agents));
+    // Selected agent installers run as root and install for the guest user.
+    for agent in agents.iter() {
         for script in agent.install_scripts() {
             s.push_str(script);
             s.push('\n');
@@ -2018,15 +2157,29 @@ fn compose_provision_script(
     s
 }
 
-fn compose_lima_guest_config(ssh_pubkey: &str, guest_user: &GuestUser) -> String {
+#[expect(
+    clippy::too_many_lines,
+    reason = "generated guest provisioning shell is kept contiguous for audit"
+)]
+fn compose_lima_guest_config(
+    ssh_pubkey: &str,
+    guest_user: &GuestUser,
+    agents: &AgentSet,
+) -> String {
     // GuestUser::new validated the name against POSIX-portable chars, so
     // it's safe to interpolate into the shell script body and a single-
     // quoted export at the top of the recipe.
     let user = guest_user.as_str();
     let home = guest_user.home();
+    let has_claude = u8::from(agents.contains(AgentId::Claude));
+    let has_codex = u8::from(agents.contains(AgentId::Codex));
+    let has_grok = u8::from(agents.contains(AgentId::Grok));
     format!(
         r#"
 export GUEST_USER='{user}'
+COOP_HAS_CLAUDE={has_claude}
+COOP_HAS_CODEX={has_codex}
+COOP_HAS_GROK={has_grok}
 
 echo "  [guest] Ensuring {user} user exists (uid 1000)..."
 if id "{user}" &>/dev/null; then
@@ -2058,7 +2211,7 @@ chown -R "{user}:{user}" "{home}/.ssh"
 chmod 700 "{home}/.ssh"
 chmod 600 "{home}/.ssh/authorized_keys"
 
-echo "  [guest] Adding {user} ~/.grok/bin and ~/.local/bin to /etc/environment PATH..."
+echo "  [guest] Adding selected agent paths to /etc/environment PATH..."
 # pam_env reads /etc/environment for every SSH session — login, non-login,
 # and non-interactive (`ssh host cmd`) alike — so this is the one layer that
 # reaches `coop claude` / `coop grok` (a remote command), their Bash-tool
@@ -2072,7 +2225,7 @@ echo "  [guest] Adding {user} ~/.grok/bin and ~/.local/bin to /etc/environment P
 # sudo keeps Ubuntu's default secure_path (we set no override), so it ignores
 # those dirs, and the guest is a single-user dev VM where that user already
 # has passwordless root — there is no privilege boundary to cross.
-if ! grep -q '^PATH="{home}/.grok/bin:' /etc/environment 2>/dev/null; then
+if [ "$COOP_HAS_GROK" = 1 ] && ! grep -q '^PATH="{home}/.grok/bin:' /etc/environment 2>/dev/null; then
     if grep -q '^PATH="{home}/.local/bin:' /etc/environment 2>/dev/null; then
         sed -i 's|^PATH="{home}/.local/bin:|PATH="{home}/.grok/bin:{home}/.local/bin:|' /etc/environment
     elif grep -q '^PATH="' /etc/environment 2>/dev/null; then
@@ -2081,12 +2234,17 @@ if ! grep -q '^PATH="{home}/.grok/bin:' /etc/environment 2>/dev/null; then
         echo 'PATH="{home}/.grok/bin:{home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games"' >> /etc/environment
     fi
 fi
+if [ "$COOP_HAS_GROK" = 0 ] && ! grep -q '^PATH="{home}/.local/bin:' /etc/environment 2>/dev/null; then
+    if grep -q '^PATH="' /etc/environment 2>/dev/null; then
+        sed -i 's|^PATH="|PATH="{home}/.local/bin:|' /etc/environment
+    else
+        echo 'PATH="{home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games"' >> /etc/environment
+    fi
+fi
 
+if [ "$COOP_HAS_CLAUDE" = 1 ]; then
 echo '  [guest] Symlinking claude into system PATH...'
 ln -sf "{home}/.local/bin/claude" /usr/local/bin/claude
-
-echo '  [guest] Symlinking grok into system PATH...'
-ln -sf "{home}/.grok/bin/grok" /usr/local/bin/grok
 
 echo '  [guest] Installing claude-yolo shortcut...'
 cat > /usr/local/bin/claude-yolo <<'YOLOEOF'
@@ -2094,6 +2252,11 @@ cat > /usr/local/bin/claude-yolo <<'YOLOEOF'
 exec claude --dangerously-skip-permissions "$@"
 YOLOEOF
 chmod 755 /usr/local/bin/claude-yolo
+fi
+
+if [ "$COOP_HAS_GROK" = 1 ]; then
+echo '  [guest] Symlinking grok into system PATH...'
+ln -sf "{home}/.grok/bin/grok" /usr/local/bin/grok
 
 echo '  [guest] Installing grok-yolo shortcut...'
 cat > /usr/local/bin/grok-yolo <<'YOLOEOF'
@@ -2101,13 +2264,16 @@ cat > /usr/local/bin/grok-yolo <<'YOLOEOF'
 exec grok --always-approve --trust --cwd /workspace "$@"
 YOLOEOF
 chmod 755 /usr/local/bin/grok-yolo
+fi
 
+if [ "$COOP_HAS_CODEX" = 1 ]; then
 echo '  [guest] Installing codex-yolo shortcut...'
 cat > /usr/local/bin/codex-yolo <<'YOLOEOF'
 #!/bin/bash
 exec codex-account --dangerously-bypass-approvals-and-sandbox "$@"
 YOLOEOF
 chmod 755 /usr/local/bin/codex-yolo
+fi
 
 echo '  [guest] Preparing workspace directory...'
 mkdir -p /workspace
@@ -2462,6 +2628,242 @@ fn lima_home() -> Result<PathBuf> {
     Ok(home.join(".lima"))
 }
 
+/// Lima opens mount source paths by name during start. Inspect both the new
+/// mount set and saved Lima specifications before allowing any guest to run.
+/// A saved specification can be reused by start, resize, restore, or
+/// reprovision without passing through `instance_template` again.
+pub(crate) fn check_writable_mounts(
+    cfg: &CoopConfig,
+    requested: &[crate::config::Mount],
+) -> Result<()> {
+    let control = lima_home()?;
+    let protected = protected_mount_paths(cfg, &control)?;
+    let mut sources = requested
+        .iter()
+        .map(|mount| check_mount_source(&mount.host_path, &protected))
+        .collect::<Result<Vec<_>>>()?;
+    sources.extend(check_saved_mounts(&control, &protected)?);
+    reject_overlapping_sources(&sources)
+}
+
+/// Reject an unsafe requested mount before lifecycle work begins. The saved
+/// Lima specification is checked at the CLI boundary and again before boot.
+pub(crate) fn check_requested_mounts(
+    cfg: &CoopConfig,
+    requested: &[crate::config::Mount],
+) -> Result<()> {
+    let control = lima_home()?;
+    let protected = protected_mount_paths(cfg, &control)?;
+    let sources = requested
+        .iter()
+        .map(|mount| check_mount_source(&mount.host_path, &protected))
+        .collect::<Result<Vec<_>>>()?;
+    reject_overlapping_sources(&sources)
+}
+
+fn protected_mount_paths(cfg: &CoopConfig, control: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
+    let config = cfg
+        .loaded_from
+        .as_deref()
+        .map_or_else(CoopConfig::default_path, Path::to_path_buf);
+    let default_data = CoopConfig::default().data_dir;
+    protected_path_views([
+        ("coop data and secret state", cfg.data_dir.as_ref()),
+        ("default coop data", default_data.as_ref()),
+        ("effective config", config.as_path()),
+        ("Lima control state", control),
+    ])
+}
+
+fn protected_path_views<const N: usize>(
+    paths: [(&'static str, &Path); N],
+) -> Result<Vec<(&'static str, PathBuf)>> {
+    let mut views = Vec::with_capacity(N * 2);
+    for (kind, path) in paths {
+        views.push((kind, std::path::absolute(path)?));
+        views.push((kind, resolved_host_path(path)?));
+    }
+    Ok(views)
+}
+
+fn reject_overlapping_sources(sources: &[WritableHostMount]) -> Result<()> {
+    for (index, source) in sources.iter().enumerate() {
+        for other in sources.iter().skip(index + 1) {
+            if source.requested == other.requested && source.resolved == other.resolved {
+                continue;
+            }
+            for left in [&source.requested, &source.resolved] {
+                for right in [&other.requested, &other.resolved] {
+                    if left.starts_with(right) || right.starts_with(left) {
+                        bail!(
+                            "Writable Lima mounts overlap at a host source path that a guest can replace. Narrow the mounts before retrying"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct WritableHostMount {
+    requested: PathBuf,
+    resolved: PathBuf,
+}
+
+fn check_saved_mounts(
+    control: &Path,
+    protected: &[(&str, PathBuf)],
+) -> Result<Vec<WritableHostMount>> {
+    let mut sources = Vec::new();
+    let global = control.join("_config");
+    if global.exists() {
+        let directory = PrivateDir::open_existing(&global)?;
+        for name in ["base.yaml", "default.yaml", "override.yaml"] {
+            let yaml = match directory.read_to_string(OsStr::new(name)) {
+                Ok(yaml) => yaml,
+                Err(error)
+                    if error
+                        .root_cause()
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error).context("Cannot inspect global Lima mounts"),
+            };
+            sources.extend(mount_sources_from_yaml(&yaml, protected, false)?);
+        }
+    }
+    // Inspect every coop-managed specification, including stopped VMs. A
+    // stopped VM must not be restarted with a mount that can expose state;
+    // an existing live exposure makes that state untrustworthy right now.
+    let entries = match std::fs::read_dir(control) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(sources),
+        Err(error) => return Err(error).context("Cannot inspect Lima control directory"),
+    };
+    for entry in entries {
+        let entry = entry.context("Cannot inspect Lima control directory entry")?;
+        if !entry.file_name().to_string_lossy().starts_with(LIMA_PREFIX) {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            bail!("Unexpected coop Lima control entry; inspect Lima state before starting a VM");
+        }
+        let directory = PrivateDir::open_existing(&entry.path())?;
+        let yaml = match directory.read_to_string(OsStr::new("lima.yaml")) {
+            Ok(yaml) => yaml,
+            Err(error)
+                if error
+                    .root_cause()
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+            {
+                bail!(
+                    "Coop Lima instance has no saved mount specification; inspect or remove its control directory before retrying"
+                );
+            }
+            Err(error) => return Err(error).context("Cannot inspect saved Lima mounts"),
+        };
+        sources.extend(mount_sources_from_yaml(&yaml, protected, true)?);
+    }
+    Ok(sources)
+}
+
+fn mount_sources_from_yaml(
+    yaml: &str,
+    protected: &[(&str, PathBuf)],
+    required: bool,
+) -> Result<Vec<WritableHostMount>> {
+    let parsed: serde_json::Value =
+        serde_saphyr::from_str(yaml).context("Cannot parse Lima mount specification")?;
+    // Lima merges `base` imports and expands Go templates before opening
+    // mount sources. The literal YAML path is not enough to validate either.
+    if parsed.get("base").is_some_and(|base| {
+        !base.is_null() && base.as_array().is_none_or(|entries| !entries.is_empty())
+    }) {
+        bail!(
+            "Lima mount specification imports a base template; remove the import before starting a VM"
+        );
+    }
+    let mounts = match parsed.get("mounts") {
+        Some(serde_json::Value::Array(mounts)) => mounts,
+        None | Some(serde_json::Value::Null) if !required => return Ok(Vec::new()),
+        _ => bail!("Lima mount specification has no valid mount list"),
+    };
+    let mut sources = Vec::new();
+    for mount in mounts {
+        if mount.get("writable").and_then(serde_json::Value::as_bool) == Some(false) {
+            continue;
+        }
+        let source = mount
+            .get("location")
+            .and_then(serde_json::Value::as_str)
+            .context("Saved writable Lima mount has no source path")?;
+        if source.contains("{{") || source.contains("}}") {
+            bail!(
+                "Saved writable Lima mount uses a path template; use an explicit host path before starting a VM"
+            );
+        }
+        let expanded = crate::shell::expand_tilde(Path::new(source));
+        sources.push(check_mount_source(&expanded, protected)?);
+    }
+    Ok(sources)
+}
+
+fn check_mount_source(source: &Path, protected: &[(&str, PathBuf)]) -> Result<WritableHostMount> {
+    if !source.is_absolute() {
+        bail!("Writable Lima mount source is not an absolute host path");
+    }
+    if source.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        bail!("Writable Lima mount source contains a dot path component");
+    }
+    let requested = std::path::absolute(source)?;
+    let resolved = resolved_host_path(source)?;
+    for (kind, path) in protected {
+        if requested.starts_with(path)
+            || path.starts_with(&requested)
+            || resolved.starts_with(path)
+            || path.starts_with(&resolved)
+        {
+            bail!(
+                "Writable Lima mount exposes {kind}. Narrow the mount or relocate protected host state, then inspect or repair exposed state before retrying"
+            );
+        }
+    }
+    Ok(WritableHostMount {
+        requested,
+        resolved,
+    })
+}
+
+/// Resolve existing symlinks and normalize a missing final component, such
+/// as a config file that has not been created yet.
+fn resolved_host_path(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("Cannot locate current host directory")?
+            .join(path)
+    };
+    match absolute.symlink_metadata() {
+        Ok(_) => return absolute.canonicalize().context("Cannot resolve host path"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Cannot inspect host path"),
+    }
+    let parent = absolute.parent().context("Host path has no parent")?;
+    let name = absolute.file_name().context("Host path has no file name")?;
+    Ok(resolved_host_path(parent)?.join(name))
+}
+
 /// Get the lifecycle state for a Lima instance. Absence is distinct from
 /// malformed output and a failed `limactl` probe.
 fn lima_state(name: &InstanceName) -> Result<Option<LimaState>> {
@@ -2531,6 +2933,201 @@ mod tests {
     use super::*;
     use crate::backend::VmBackend as _;
     use std::fs;
+
+    #[test]
+    fn writable_mount_guard_rejects_protected_state_and_symlink_aliases() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let home = root.path().join("home");
+        let project = home.join("project");
+        let data = home.join(".coop");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("config.toml"), "").unwrap();
+        std::os::unix::fs::symlink(&home, root.path().join("alias")).unwrap();
+        let protected = [
+            ("data", resolved_host_path(&data).unwrap()),
+            (
+                "config",
+                resolved_host_path(&data.join("config.toml")).unwrap(),
+            ),
+        ];
+        assert!(check_mount_source(&project, &protected).is_ok());
+        for source in [&home, &data, &root.path().join("alias/.coop")] {
+            let error = check_mount_source(source, &protected).unwrap_err();
+            assert!(error.to_string().contains("Writable Lima mount exposes"));
+        }
+    }
+
+    #[test]
+    fn mount_guard_uses_custom_data_and_effective_config_paths() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let custom = root.path().join("custom-data");
+        let config = root.path().join("other-config.toml");
+        let control = root.path().join("lima");
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(&custom),
+            loaded_from: Some(config.clone()),
+            ..CoopConfig::default()
+        };
+        let protected = protected_mount_paths(&cfg, &control).unwrap();
+        let default_data = CoopConfig::default().data_dir;
+        for source in [
+            custom.as_path(),
+            config.as_path(),
+            control.as_path(),
+            default_data.as_ref(),
+        ] {
+            assert!(check_mount_source(source, &protected).is_err());
+        }
+        let safe = root.path().join("project");
+        fs::create_dir_all(&safe).unwrap();
+        assert!(check_mount_source(&safe, &protected).is_ok());
+    }
+
+    #[test]
+    fn mount_guard_checks_reopened_symlink_path_and_resolved_target() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let project = root.path().join("project");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_config = outside.join("config.toml");
+        fs::write(&outside_config, "").unwrap();
+        let config = project.join("config.toml");
+        std::os::unix::fs::symlink(&outside_config, &config).unwrap();
+        let protected = protected_path_views([("config", config.as_path())]).unwrap();
+        assert!(check_mount_source(&project, &protected).is_err());
+        assert!(check_mount_source(&outside, &protected).is_err());
+    }
+
+    #[test]
+    fn saved_lima_mount_guard_checks_replayed_yaml() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let control = root.path().join("lima");
+        let instance = control.join("coop-project");
+        let data = root.path().join("data");
+        let project = root.path().join("project");
+        crate::fs_util::private_dir(&instance).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let protected = [("data", resolved_host_path(&data).unwrap())];
+        assert!(check_saved_mounts(&control, &protected).is_err());
+        fs::write(
+            instance.join("lima.yaml"),
+            format!(
+                "mounts:\n- location: '{}'\n  writable: true\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+        let result = check_saved_mounts(&control, &protected);
+        assert!(result.is_ok(), "{result:?}");
+        fs::create_dir(project.join("inner")).unwrap();
+        let alias = root.path().join("project-alias");
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        fs::write(
+            instance.join("lima.yaml"),
+            format!(
+                "mounts:\n- location: '{}'\n  writable: true\n- location: '{}'\n  writable: true\n",
+                alias.display(),
+                alias.join("inner").display()
+            ),
+        )
+        .unwrap();
+        let sources = check_saved_mounts(&control, &protected).unwrap();
+        assert!(reject_overlapping_sources(&sources).is_err());
+        fs::write(
+            instance.join("lima.yaml"),
+            format!(
+                "mounts:\n- location: '{}'\n  writable: true\n",
+                root.path().display()
+            ),
+        )
+        .unwrap();
+        assert!(check_saved_mounts(&control, &protected).is_err());
+    }
+
+    #[test]
+    fn global_lima_override_mount_is_checked_before_selection() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let control = root.path().join("lima");
+        let global = control.join("_config");
+        let data = root.path().join("data");
+        crate::fs_util::private_dir(&global).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let protected = [("data", resolved_host_path(&data).unwrap())];
+        fs::write(global.join("default.yaml"), "mountType: virtiofs\n").unwrap();
+        assert!(check_saved_mounts(&control, &protected).is_ok());
+        fs::write(
+            global.join("override.yaml"),
+            format!(
+                "mounts:\n- location: '{}'\n  writable: true\n",
+                root.path().display()
+            ),
+        )
+        .unwrap();
+        assert!(check_saved_mounts(&control, &protected).is_err());
+    }
+
+    #[test]
+    fn writable_lima_home_alias_cannot_hide_protected_state() {
+        let home = dirs::home_dir().unwrap();
+        let protected = [("data", resolved_host_path(&home.join(".coop")).unwrap())];
+        let yaml = "mounts:\n- location: '~'\n  writable: true\n";
+        assert!(mount_sources_from_yaml(yaml, &protected, false).is_err());
+    }
+
+    #[test]
+    fn saved_mount_guard_rejects_sources_lima_can_expand_or_import() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let protected = [("data", root.path().join("data"))];
+        for yaml in [
+            "mounts:\n- location: '/Users/{{.User}}'\n  writable: true\n",
+            "mounts:\n- location: '/Users/{{.User}}'\n  writable: false\n- location: '/tmp/project'\n  writable: true\n",
+            "base: ./unsafe.yaml\nmounts: []\n",
+            "base:\n- ./unsafe.yaml\n",
+        ] {
+            let result = mount_sources_from_yaml(yaml, &protected, false);
+            // A read-only template cannot expose host secrets through a
+            // writable mount; the writable source is still checked.
+            if yaml.contains("writable: false") {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert!(result.is_err(), "{yaml}");
+            }
+        }
+        assert!(mount_sources_from_yaml("base: []\nmounts: []\n", &protected, false).is_ok());
+    }
+
+    #[test]
+    fn writable_mount_sources_cannot_replace_another_sources_ancestor() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let outer = root.path().join("outer");
+        let inner = outer.join("inner");
+        let separate = root.path().join("separate");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(&separate).unwrap();
+        let outer = check_mount_source(&outer, &[]).unwrap();
+        let inner = check_mount_source(&inner, &[]).unwrap();
+        let separate = check_mount_source(&separate, &[]).unwrap();
+        assert!(reject_overlapping_sources(&[outer, separate]).is_ok());
+        assert!(reject_overlapping_sources(std::slice::from_ref(&inner)).is_ok());
+        let outer = check_mount_source(&root.path().join("outer"), &[]).unwrap();
+        assert!(reject_overlapping_sources(&[outer, inner]).is_err());
+        let outer = check_mount_source(&root.path().join("outer"), &[]).unwrap();
+        let duplicate = check_mount_source(&root.path().join("outer"), &[]).unwrap();
+        assert!(reject_overlapping_sources(&[outer, duplicate]).is_ok());
+        std::os::unix::fs::symlink(root.path().join("outer"), root.path().join("outer/self"))
+            .unwrap();
+        let self_alias = check_mount_source(&root.path().join("outer/self"), &[]).unwrap();
+        let outer = check_mount_source(&root.path().join("outer"), &[]).unwrap();
+        assert!(reject_overlapping_sources(&[outer, self_alias]).is_err());
+        std::os::unix::fs::symlink(root.path().join("separate"), root.path().join("outer/link"))
+            .unwrap();
+        let alias = check_mount_source(&root.path().join("outer/link"), &[]).unwrap();
+        let outer = check_mount_source(&root.path().join("outer"), &[]).unwrap();
+        assert!(reject_overlapping_sources(&[outer, alias]).is_err());
+    }
 
     #[test]
     fn packaged_lima_executes_with_its_helper_path() {
@@ -2625,6 +3222,7 @@ mod tests {
         PrivateDir::create(&cfg.image_dir(&image)).unwrap();
         let metadata = TemplateConfig {
             version: TEMPLATE_VERSION,
+            agents: crate::agents::AgentSet::default(),
             created: "2026-01-01T00:00:00Z".to_string(),
             install_script_hash: provision_script_hash(&cfg, &[], &user),
             profiles: Vec::new(),
@@ -2660,6 +3258,7 @@ mod tests {
         let opts = SetupOptions {
             skip_confirm: true,
             rebuild: false,
+            agents: None,
             profiles: Vec::new(),
             extra_packages: Vec::new(),
             post_install: None,
@@ -2760,6 +3359,51 @@ mod tests {
                 1
             );
         }
+        let cfg = CoopConfig::default();
+        fs::write(root.join("inventory"), "{\"name\":\"coop-alpha\",\"status\":\"Stopped\"}\n{\"name\":\"coop-beta\",\"status\":\"Stopped\"}\n").unwrap();
+        fs::write(root.join("count"), "").unwrap();
+        let mut visited = Vec::new();
+        crate::backend::LimaBackend
+            .visit_running_for_status(&cfg, &instances[..2], &mut |index, running| {
+                visited.push((index, running.is_some()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, [(0, false), (1, false)]);
+        assert_eq!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        fs::write(
+            root.join("inventory"),
+            "{\"name\":\"coop-alpha\",\"status\":\"Stopped\"}\ninvalid\n",
+        )
+        .unwrap();
+        fs::write(root.join("count"), "").unwrap();
+        visited.clear();
+        let error = crate::backend::LimaBackend
+            .visit_running_for_status(&cfg, &instances[..2], &mut |index, running| {
+                visited.push((index, running.is_some()));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to parse limactl JSON output")
+        );
+        assert_eq!(visited, [(0, false)]);
+        assert_eq!(
+            fs::read_to_string(root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
         fs::write(root.join("inventory"), "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n{\"name\":\"coop-beta\",\"status\":\"Stopped\"}\n").unwrap();
         fs::write(root.join("count"), "").unwrap();
         assert_eq!(
@@ -2968,9 +3612,10 @@ mod tests {
             image: ImageName::new("default").unwrap(),
             firecracker_control: crate::config::FirecrackerControlMode::LegacyTcp,
         };
-        std::fs::create_dir(&inst.dir).unwrap();
+        crate::fs_util::private_dir(&inst.dir).unwrap();
         let metadata = inst.dir.join("instance.json");
-        std::fs::write(&metadata, "metadata sentinel").unwrap();
+        inst.save().unwrap();
+        let metadata_before = std::fs::read(&metadata).unwrap();
         let lima_dir = root.join("lima/coop-test");
         std::fs::create_dir_all(&lima_dir).unwrap();
         std::fs::set_permissions(root.join("lima"), std::fs::Permissions::from_mode(0o700))
@@ -3040,6 +3685,7 @@ mod tests {
             }
             _ => assert!(running.is_err(), "{mode} was treated as stopped"),
         }
+        assert_named_status_uses_one_inventory(&backend, &cfg, &inst, &calls_path, mode);
 
         let destroyed = backend.destroy_instance(&cfg, &inst);
         if matches!(
@@ -3047,14 +3693,40 @@ mod tests {
             "nonzero" | "malformed" | "missing_status" | "Restarting"
         ) {
             assert!(destroyed.is_err(), "{mode} removed metadata");
-            assert_eq!(
-                std::fs::read_to_string(&metadata).unwrap(),
-                "metadata sentinel"
-            );
+            assert_eq!(std::fs::read(&metadata).unwrap(), metadata_before);
             assert!(disk.exists());
         } else {
             assert!(destroyed.is_ok(), "{mode}: {destroyed:?}");
             assert!(!metadata.exists());
+        }
+    }
+
+    fn assert_named_status_uses_one_inventory(
+        backend: &crate::backend::LimaBackend,
+        cfg: &CoopConfig,
+        inst: &Instance,
+        calls_path: &Path,
+        mode: &str,
+    ) {
+        let before = std::fs::read_to_string(calls_path)
+            .unwrap()
+            .lines()
+            .filter(|call| *call == "list --json")
+            .count();
+        let report = backend.status_named(cfg, inst);
+        let after = std::fs::read_to_string(calls_path)
+            .unwrap()
+            .lines()
+            .filter(|call| *call == "list --json")
+            .count();
+        assert_eq!(after - before, 1, "{mode}: named status queried Lima twice");
+        match mode {
+            "Running" => {
+                let report = report.unwrap().unwrap();
+                assert!(report.contains("SSH: localhost:2222"), "{report}");
+            }
+            "Stopped" => assert!(report.unwrap().is_none()),
+            _ => assert!(report.is_err(), "{mode} was treated as stopped"),
         }
     }
 
@@ -3301,6 +3973,26 @@ mod tests {
         assert_eq!(parsed["mounts"].as_array().unwrap().len(), 0);
 
         assert_eq!(parsed["provision"][0]["script"].as_str(), Some(script));
+    }
+
+    #[test]
+    fn codex_only_provision_script_excludes_other_installers() {
+        let agents = AgentSet::new(vec![AgentId::Codex]).unwrap();
+        let script = compose_provision_script_for_agents(
+            "ssh-ed25519 AAAA test@test",
+            &[],
+            &GuestUser::default(),
+            &agents,
+        );
+        assert!(script.contains(crate::guest::SCRIPT_CODEX));
+        assert!(script.contains(crate::guest::SCRIPT_CODEX_ACCOUNT));
+        assert!(!script.contains(crate::guest::SCRIPT_CLAUDE_CODE));
+        assert!(!script.contains(crate::guest::SCRIPT_GROK));
+        assert!(!script.contains(crate::guest::SCRIPT_OMP));
+        assert!(!script.contains(crate::guest::SCRIPT_PI));
+        assert!(script.contains("COOP_HAS_CLAUDE=0"));
+        assert!(script.contains("COOP_HAS_CODEX=1"));
+        assert!(script.contains("COOP_HAS_GROK=0"));
     }
 
     #[test]
@@ -3786,6 +4478,7 @@ mod tests {
         };
         let metadata = TemplateConfig {
             version: TEMPLATE_VERSION,
+            agents: crate::agents::AgentSet::default(),
             created: utc_timestamp(),
             install_script_hash: Sha256Hash::of("fixture"),
             profiles: Vec::new(),
