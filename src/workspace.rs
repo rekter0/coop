@@ -473,7 +473,7 @@ pub fn write_ssh_config(running: &RunningInstance) -> Result<()> {
     let inst = running.instance();
     let target = running.target();
 
-    update_ssh_config(target, inst)?;
+    update_ssh_config(target, inst, MissingAlias::Install)?;
 
     let host = ssh_config_host(inst);
     let block = ssh_config_block(target, inst)?;
@@ -500,22 +500,12 @@ pub fn write_ssh_config(running: &RunningInstance) -> Result<()> {
 /// the forwarded port changes (Firecracker ports are stable, so this is a
 /// no-op rewrite there).
 pub fn refresh_ssh_config_if_present(target: &SshTarget, inst: &Instance) -> Result<()> {
-    let ssh_config = ssh_config_path()?;
-    if !ssh_config.exists() {
-        return Ok(());
-    }
-
-    let content = fs::read_to_string(&ssh_config).context("Failed to read ~/.ssh/config")?;
-    if !marker_block_present(&content, &ssh_config_host(inst)) {
-        return Ok(());
-    }
-
-    update_ssh_config(target, inst)
+    update_ssh_config(target, inst, MissingAlias::Ignore)
 }
 
 /// Whether `~/.ssh/config` content already holds a coop block for `host`.
 fn marker_block_present(content: &str, host: &str) -> bool {
-    let marker = format!("{MARKER_PREFIX} {host}");
+    let marker = format!("{MARKER_PREFIX}{host}");
     content.lines().any(|line| line.trim() == marker)
 }
 
@@ -524,24 +514,8 @@ pub fn remove_all_ssh_config() -> Result<()> {
     remove_all_ssh_config_at(&ssh_config_path()?)
 }
 
-/// Strip every coop marker block from `ssh_config`, rewriting it only when
-/// something was removed. A missing file is a no-op. Split from the public
-/// entry point so the read/clean/gated-write logic is testable against a
-/// temp path without mutating the process's `$HOME`.
-fn remove_all_ssh_config_at(ssh_config: &Path) -> Result<()> {
-    if !ssh_config.exists() {
-        return Ok(());
-    }
-
-    let content = fs::read_to_string(ssh_config).context("Failed to read ~/.ssh/config")?;
-
-    let cleaned = remove_marker_blocks(&content);
-    if cleaned.len() != content.len() {
-        atomic_write(ssh_config, &cleaned).context("Failed to write ~/.ssh/config")?;
-        tracing::info!("Removed coop SSH config blocks");
-    }
-
-    Ok(())
+fn remove_all_ssh_config_at(path: &Path) -> Result<()> {
+    edit_ssh_config(path, |existing| Ok(remove_ssh_blocks(existing, None)))
 }
 
 /// Remove SSH config block for a specific instance.
@@ -549,25 +523,11 @@ pub fn remove_ssh_config(inst: &Instance) -> Result<()> {
     remove_ssh_config_at(&ssh_config_path()?, inst)
 }
 
-/// Strip the coop marker block for `inst` from `ssh_config`, rewriting it
-/// only when that block was present. A missing file is a no-op. Split from
-/// the public entry point for the same reason as
-/// [`remove_all_ssh_config_at`].
-fn remove_ssh_config_at(ssh_config: &Path, inst: &Instance) -> Result<()> {
-    if !ssh_config.exists() {
-        return Ok(());
-    }
-
-    let content = fs::read_to_string(ssh_config).context("Failed to read ~/.ssh/config")?;
-    let host_name = ssh_config_host(inst);
-
-    let cleaned = remove_named_marker_block(&content, &host_name);
-    if cleaned.len() != content.len() {
-        atomic_write(ssh_config, &cleaned).context("Failed to write ~/.ssh/config")?;
-        tracing::info!("Removed SSH config block for instance '{}'", inst.name);
-    }
-
-    Ok(())
+fn remove_ssh_config_at(path: &Path, inst: &Instance) -> Result<()> {
+    let host = ssh_config_host(inst);
+    edit_ssh_config(path, |existing| {
+        Ok(remove_ssh_blocks(existing, Some(&host)))
+    })
 }
 
 // ── Transport: rsync ──────────────────────────────────────────
@@ -1078,15 +1038,7 @@ fn pull_destination_is_nonempty(dest: &Path) -> Result<bool> {
 
 // ── SSH config / VS Code ──────────────────────────────────────
 
-/// Write content to a file atomically via temp file + rename.
-///
-/// Delegates to `fs_util::atomic_write_ssh` which preserves
-/// permissions from the original file (defaults to 0o600).
-fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    crate::fs_util::atomic_write_ssh(path, content)
-}
-
-const MARKER_PREFIX: &str = "# coop START";
+const MARKER_PREFIX: &str = "# coop START ";
 const MARKER_END: &str = "# coop END";
 
 fn ssh_config_host(inst: &Instance) -> String {
@@ -1103,7 +1055,7 @@ fn ssh_config_block(target: &SshTarget, inst: &Instance) -> Result<String> {
     let host = ssh_config_host(inst);
     let transport = target.ssh_config_transport()?;
     Ok(format!(
-        "{MARKER_PREFIX} {host}\n\
+        "{MARKER_PREFIX}{host}\n\
          Host {host}\n\
          {transport}\
          \x20   User {}\n\
@@ -1116,66 +1068,65 @@ fn ssh_config_block(target: &SshTarget, inst: &Instance) -> Result<String> {
          \x20   LogLevel ERROR\n\
          {MARKER_END}",
         target.user(),
-        target.key_path().display(),
+        crate::openssh::config_path(target.key_path(), "SSH alias identity path")?,
     ))
 }
 
-fn update_ssh_config(target: &SshTarget, inst: &Instance) -> Result<()> {
-    let ssh_config = ssh_config_path()?;
-
-    if let Some(parent) = ssh_config.parent() {
-        fs::create_dir_all(parent).context("Failed to create ~/.ssh directory")?;
-    }
-
-    let block = ssh_config_block(target, inst)?;
-    let host = ssh_config_host(inst);
-
-    let existing = if ssh_config.exists() {
-        fs::read_to_string(&ssh_config).context("Failed to read ~/.ssh/config")?
-    } else {
-        String::new()
-    };
-
-    let new_content = place_marker_block(&existing, &host, &block);
-    atomic_write(&ssh_config, &new_content).context("Failed to write ~/.ssh/config")?;
-
-    tracing::info!("Updated SSH config at {}", ssh_config.display());
-    Ok(())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingAlias {
+    Install,
+    Ignore,
 }
 
-/// Put `block` (the marker block for `host`) where ssh will read it before
-/// the user's own sections: just above the first `Host` or `Match` line.
+fn update_ssh_config(target: &SshTarget, inst: &Instance, missing: MissingAlias) -> Result<()> {
+    let path = ssh_config_path()?;
+    if missing == MissingAlias::Install
+        && let Some(parent) = path.parent()
+    {
+        fs::create_dir_all(parent).context("Failed to create ~/.ssh directory")?;
+    }
+    let host = ssh_config_host(inst);
+    edit_ssh_config(&path, |existing| {
+        if missing == MissingAlias::Ignore && !marker_block_present(existing, &host) {
+            return Ok(existing.to_string());
+        }
+        place_ssh_block(existing, &host, &ssh_config_block(target, inst)?)
+    })
+}
+
+/// Replace the coop block for `host` in `existing` with `block`, placed
+/// where ssh reads it before the user's own sections.
 ///
 /// ssh takes the first value it finds for each option, so a block appended
 /// after a user's `Host *` loses `User`, `Port`, and `IdentityFile` to it.
-/// The block cannot go above that first section either: until the next
-/// `Host`/`Match`, every line belongs to the block's host, which would
-/// silently scope the user's global options to the coop alias. With no
-/// section in the file, the block is appended. Any existing block for
-/// `host`, wherever it is, is removed first, so rewriting is idempotent and
-/// moves a block written by an older coop into place.
-fn place_marker_block(content: &str, host: &str, block: &str) -> String {
-    let cleaned = remove_named_marker_block(content, host);
-    let lines: Vec<&str> = cleaned.lines().collect();
-    let Some(first_section) = lines.iter().position(|line| starts_ssh_section(line)) else {
-        return if cleaned.is_empty() {
-            format!("{block}\n")
-        } else {
-            format!("{cleaned}\n{block}\n")
-        };
-    };
-    let mut out = String::new();
-    for line in &lines[..first_section] {
-        out.push_str(line);
-        out.push('\n');
+/// The block goes just above the first `Host`/`Match` line or coop block,
+/// not higher: until the next section, every line belongs to the block's
+/// host, which would scope the user's global options to the coop alias.
+/// With no section, the block is appended. The block is inserted without a
+/// separating blank line so [`remove_ssh_blocks`] restores the exact bytes.
+fn place_ssh_block(existing: &str, host: &str, block: &str) -> Result<String> {
+    let cleaned = remove_ssh_blocks(existing, Some(host));
+    if marker_block_present(&cleaned, host) {
+        bail!("Incomplete SSH config block for {host}; repair its markers in ~/.ssh/config");
     }
-    out.push_str(block);
-    out.push_str("\n\n");
-    for line in &lines[first_section..] {
-        out.push_str(line);
-        out.push('\n');
+    let mut offset = 0;
+    for line in cleaned.split_inclusive('\n') {
+        if starts_ssh_section(line) || line.trim_start().starts_with(MARKER_PREFIX) {
+            return Ok(format!(
+                "{}{block}\n{}",
+                &cleaned[..offset],
+                &cleaned[offset..]
+            ));
+        }
+        offset += line.len();
     }
-    out
+    let mut updated = cleaned;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(block);
+    updated.push('\n');
+    Ok(updated)
 }
 
 /// Whether `line` opens an `ssh_config` section: a `Host` or `Match` keyword,
@@ -1189,73 +1140,53 @@ fn starts_ssh_section(line: &str) -> bool {
     keyword.eq_ignore_ascii_case("host") || keyword.eq_ignore_ascii_case("match")
 }
 
-/// Remove all coop marker blocks from SSH config, each with the blank line
-/// [`place_marker_block`] puts after it.
-fn remove_marker_blocks(content: &str) -> String {
-    let mut result = String::new();
-    let mut in_block = false;
-    let mut after_block = false;
-
-    for line in content.lines() {
-        if line.trim().starts_with(MARKER_PREFIX) {
-            in_block = true;
-            continue;
-        }
-        if line.trim() == MARKER_END {
-            in_block = false;
-            after_block = true;
-            continue;
-        }
-        if std::mem::take(&mut after_block) && line.trim().is_empty() {
-            continue;
-        }
-        if !in_block {
-            result.push_str(line);
-            result.push('\n');
-        }
+fn edit_ssh_config(path: &Path, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+    let directory = path
+        .parent()
+        .context("SSH config has no parent directory")?;
+    if !directory.try_exists()? {
+        return Ok(());
     }
-
-    let trimmed = result.trim_end_matches('\n');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n")
+    // Renaming the config replaces its inode. The directory lock serializes
+    // coop writers for every instance, including refresh and uninstall.
+    let _lock =
+        crate::fs_util::lock_existing_dir_bounded(directory, std::time::Duration::from_secs(30))?;
+    let existing = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).context("Failed to read ~/.ssh/config"),
+    };
+    let updated = edit(&existing)?;
+    if updated != existing {
+        crate::fs_util::atomic_write_ssh(path, &updated)
+            .context("Failed to write ~/.ssh/config")?;
     }
+    Ok(())
 }
 
-/// Remove the marker block for a specific instance host name, with the
-/// blank line [`place_marker_block`] puts after it.
-fn remove_named_marker_block(content: &str, host: &str) -> String {
-    let target_marker = format!("{MARKER_PREFIX} {host}");
-    let mut result = String::new();
-    let mut in_block = false;
-    let mut after_block = false;
-
-    for line in content.lines() {
-        if line.trim() == target_marker {
-            in_block = true;
+/// Remove complete coop blocks and preserve all other bytes of the user's SSH config.
+fn remove_ssh_blocks(content: &str, host: Option<&str>) -> String {
+    let mut result = String::with_capacity(content.len());
+    let mut block_start = None;
+    for line in content.split_inclusive('\n') {
+        let marker = line.trim();
+        if let Some(block_host) = marker.strip_prefix(MARKER_PREFIX)
+            && let Some(name) = block_host.strip_prefix("coop-")
+            && crate::config::InstanceName::new(name).is_ok()
+        {
+            // A new opener leaves an earlier unterminated block untouched.
+            block_start = host
+                .is_none_or(|target| target == block_host)
+                .then_some(result.len());
+        } else if marker == MARKER_END
+            && let Some(start) = block_start.take()
+        {
+            result.truncate(start);
             continue;
         }
-        if in_block && line.trim() == MARKER_END {
-            in_block = false;
-            after_block = true;
-            continue;
-        }
-        if std::mem::take(&mut after_block) && line.trim().is_empty() {
-            continue;
-        }
-        if !in_block {
-            result.push_str(line);
-            result.push('\n');
-        }
+        result.push_str(line);
     }
-
-    let trimmed = result.trim_end_matches('\n');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n")
-    }
+    result
 }
 
 const CODE_INSTALL_HINT: &str =
@@ -2352,7 +2283,7 @@ Host coop-1\n\
     HostName 172.16.0.3\n\
 # coop END\n";
 
-        let result = remove_marker_blocks(input);
+        let result = remove_ssh_blocks(input, None);
         assert!(!result.contains("coop-0"));
         assert!(!result.contains("coop-1"));
         assert!(result.contains("Host other"));
@@ -2371,7 +2302,7 @@ Host coop-b\n\
     HostName 172.16.0.3\n\
 # coop END\n";
 
-        let result = remove_named_marker_block(input, "coop-a");
+        let result = remove_ssh_blocks(input, Some("coop-a"));
         assert!(!result.contains("coop-a"));
         assert!(result.contains("coop-b"));
         assert!(result.contains("172.16.0.3"));
@@ -2393,8 +2324,8 @@ Host coop-a
 # coop END";
 
     #[test]
-    fn place_marker_block_goes_before_the_first_section() {
-        let placed = place_marker_block(USER_CONFIG, "coop-a", COOP_BLOCK);
+    fn place_ssh_block_goes_before_the_first_section() {
+        let placed = place_ssh_block(USER_CONFIG, "coop-a", COOP_BLOCK).unwrap();
         assert_eq!(
             placed,
             "\
@@ -2405,7 +2336,6 @@ ServerAliveInterval 30
 Host coop-a
     User ubuntu
 # coop END
-
 Host *
     User root
     IdentityFile ~/.ssh/id_rsa
@@ -2414,32 +2344,50 @@ Host *
     }
 
     #[test]
-    fn place_marker_block_is_idempotent_and_reversible() {
-        let once = place_marker_block(USER_CONFIG, "coop-a", COOP_BLOCK);
-        assert_eq!(place_marker_block(&once, "coop-a", COOP_BLOCK), once);
-        assert_eq!(remove_named_marker_block(&once, "coop-a"), USER_CONFIG);
-        assert_eq!(remove_marker_blocks(&once), USER_CONFIG);
+    fn place_ssh_block_is_idempotent_and_reversible() {
+        let once = place_ssh_block(USER_CONFIG, "coop-a", COOP_BLOCK).unwrap();
+        assert_eq!(place_ssh_block(&once, "coop-a", COOP_BLOCK).unwrap(), once);
+        assert_eq!(remove_ssh_blocks(&once, Some("coop-a")), USER_CONFIG);
+        assert_eq!(remove_ssh_blocks(&once, None), USER_CONFIG);
     }
 
     #[test]
-    fn place_marker_block_moves_a_block_appended_by_older_coop() {
-        let legacy = format!("{USER_CONFIG}\n{COOP_BLOCK}\n");
+    fn place_ssh_block_moves_a_block_appended_by_older_coop() {
+        let legacy = format!("{USER_CONFIG}{COOP_BLOCK}\n");
         assert_eq!(
-            place_marker_block(&legacy, "coop-a", COOP_BLOCK),
-            place_marker_block(USER_CONFIG, "coop-a", COOP_BLOCK)
+            place_ssh_block(&legacy, "coop-a", COOP_BLOCK).unwrap(),
+            place_ssh_block(USER_CONFIG, "coop-a", COOP_BLOCK).unwrap()
         );
     }
 
     #[test]
-    fn place_marker_block_appends_without_sections() {
+    fn place_ssh_block_appends_without_sections() {
         assert_eq!(
-            place_marker_block("", "coop-a", COOP_BLOCK),
+            place_ssh_block("", "coop-a", COOP_BLOCK).unwrap(),
             format!("{COOP_BLOCK}\n")
         );
         assert_eq!(
-            place_marker_block("ServerAliveInterval 30\n", "coop-a", COOP_BLOCK),
-            format!("ServerAliveInterval 30\n\n{COOP_BLOCK}\n")
+            place_ssh_block("ServerAliveInterval 30", "coop-a", COOP_BLOCK).unwrap(),
+            format!("ServerAliveInterval 30\n{COOP_BLOCK}\n")
         );
+    }
+
+    #[test]
+    fn place_ssh_block_does_not_split_another_coop_block() {
+        let other = "# coop START coop-b\nHost coop-b\n    User ubuntu\n# coop END\n";
+        let existing = format!("ServerAliveInterval 30\n{other}Host *\n    User root\n");
+        let placed = place_ssh_block(&existing, "coop-a", COOP_BLOCK).unwrap();
+        assert_eq!(
+            placed,
+            format!("ServerAliveInterval 30\n{COOP_BLOCK}\n{other}Host *\n    User root\n")
+        );
+        assert_eq!(remove_ssh_blocks(&placed, Some("coop-a")), existing);
+    }
+
+    #[test]
+    fn place_ssh_block_refuses_an_unterminated_block_for_the_host() {
+        let broken = format!("# coop START coop-a\nHost coop-a\n{USER_CONFIG}");
+        assert!(place_ssh_block(&broken, "coop-a", COOP_BLOCK).is_err());
     }
 
     #[test]
@@ -2467,7 +2415,7 @@ Host *
     #[test]
     fn remove_named_block_noop_when_missing() {
         let input = "Host something\n    HostName 1.2.3.4\n";
-        let result = remove_named_marker_block(input, "coop-x");
+        let result = remove_ssh_blocks(input, Some("coop-x"));
         assert_eq!(result, input);
     }
 
@@ -2565,17 +2513,12 @@ Host coop-0\n\
     HostName 172.16.0.2\n\
 # coop END\n";
 
-        let result = remove_marker_blocks(input);
+        let result = remove_ssh_blocks(input, None);
         assert!(result.is_empty());
     }
 
     #[test]
     fn remove_named_marker_block_removes_only_the_named_block() {
-        // `before`, `after`, and a second coop block bracket the target so the
-        // END-detection guard (`in_block && line == MARKER_END`) is exercised
-        // both inside and outside a block. A `&&`→`||` mutant would drop the
-        // surviving block's END line; a `==`→`!=` mutant would leave the
-        // target block's body behind. Asserting the exact result kills both.
         let input = "\
 Host before\n\
     HostName 1.1.1.1\n\
@@ -2590,7 +2533,7 @@ Host coop-other\n\
     HostName 4.4.4.4\n\
 # coop END\n";
 
-        let result = remove_named_marker_block(input, "coop-target");
+        let result = remove_ssh_blocks(input, Some("coop-target"));
 
         let expected = "\
 Host before\n\
@@ -2602,6 +2545,49 @@ Host coop-other\n\
     HostName 4.4.4.4\n\
 # coop END\n";
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn concurrent_ssh_config_edits_preserve_both_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for host in ["first", "second"] {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    edit_ssh_config(path, |existing| {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        Ok(format!("{existing}Host {host}\n"))
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let config = fs::read_to_string(path).unwrap();
+        let mut hosts: Vec<_> = config.lines().collect();
+        hosts.sort_unstable();
+        assert_eq!(hosts, ["Host first", "Host second"]);
+    }
+
+    #[test]
+    fn ssh_cleanup_preserves_incomplete_markers_and_unrelated_bytes() {
+        let keep = "# coop START coop-test\r\nHost keep\r\n\r\n";
+        let block = "# coop START coop-other\nHost coop-other\n# coop END\n";
+        let tail = "# coop STARTED\n# coop END\nHost last";
+        let input = format!("{keep}{block}{tail}");
+        assert_eq!(remove_ssh_blocks(&input, None), format!("{keep}{tail}"));
+        assert_eq!(remove_ssh_blocks(&input, Some("coop-test")), input);
+    }
+
+    #[test]
+    fn ssh_alias_quotes_identity_path() {
+        let dir = crate::test_support::private_tempdir().unwrap();
+        let target = fake_ssh_target().with_key_path(PathBuf::from("/tmp/coop user's data/%h"));
+        let block = ssh_config_block(&target, &temp_instance(dir.path())).unwrap();
+        assert!(block.contains("    IdentityFile \"/tmp/coop user's data/%%h\"\n"));
     }
 
     #[test]

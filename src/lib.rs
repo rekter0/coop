@@ -230,7 +230,7 @@ enum Commands {
         #[arg(long = "env", value_name = "KEY=VALUE")]
         guest_env: Vec<String>,
     },
-    /// Check prerequisites, install Firecracker, fetch kernel and build template rootfs
+    /// Check prerequisites and prepare a VM image for this platform
     Setup {
         /// Skip confirmation prompts (accept all)
         #[arg(short = 'y', long)]
@@ -364,7 +364,7 @@ enum Commands {
         /// Instance name (required if multiple instances exist)
         #[arg(
             value_parser = config::InstanceName::new,
-            add = ArgValueCandidates::new(completions::instance_candidates),
+            add = ArgValueCandidates::new(completions::running_instance_candidates),
         )]
         name: Option<config::InstanceName>,
         /// Prompt for permissions instead of skipping them
@@ -684,7 +684,7 @@ enum Commands {
         #[command(subcommand)]
         action: GithubAction,
     },
-    /// Manage the credential-injecting proxy (issue #411)
+    /// Manage the credential-injecting proxy
     Proxy {
         #[command(subcommand)]
         action: ProxyAction,

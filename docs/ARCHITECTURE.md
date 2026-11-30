@@ -63,8 +63,7 @@ coop/
 │   └── commands/           # one module per command domain (see below)
 ├── coop-proxy/             # separate binary crate: credential injection, policy, TLS, jail
 ├── scripts/guest/          # guest-image provisioning scripts (embedded at build)
-├── guest/init.sh           # guest first-boot init
-├── tests/                  # integration test scripts (see AGENTS.md "Before committing")
+├── tests/                  # integration test scripts (see docs/testing.md)
 ├── fuzz/                   # cargo-fuzz targets (own workspace)
 └── docs/                   # this tree
 ```
@@ -221,7 +220,7 @@ The lifecycle is **setup → up/start → shell → stop → destroy**. A first 
    allowlisted config files and a managed `settings.json`, and on first boot
    install the *delta* of marketplaces/plugins/MCP servers not already baked
    into the golden image.
-6. **Workspace** — `--workspace` copies via rsync; `--git-repo` clones inside
+6. **Workspace** — `coop up DIR` copies via rsync by default; `--git-repo` clones inside
    the guest; mounts are live on Lima and rsync'd on Firecracker. Persist
    `WorkspaceState`. A configured `[readonly_mount]` is already in place by
    now: the backend attaches it at every boot (a read-only drive built by
@@ -287,7 +286,7 @@ atomic; the pair is not a single transaction. Official builds cannot replace
 the metadata origin at runtime. A separately compiled test policy permits only
 a loopback fixture for the host-only updater integration test. A background notifier checks for
 new versions on a 24-hour interval (disabled in dev/CI/non-TTY). The full verification chain and
-its trust properties are documented in [`trust-model.md`](trust-model.md#coop-update-trust-chain).
+its trust properties are summarized in [`trust-model.md`](trust-model.md#coop-update-trust-chain).
 
 ## Guest image
 
