@@ -21,7 +21,7 @@ use crate::naming::is_safe_name_char;
 /// [`RepoSlug::new`] (or [`FromStr`] / [`Deserialize`], both of which
 /// delegate to it). The constructor enforces:
 /// - exactly one `/` separator
-/// - non-empty owner and repo segments
+/// - non-empty owner and repo segments, excluding the URL path components `.` and `..`
 /// - GitHub-allowed characters only: ASCII alphanumerics plus `-`, `_`, `.`
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RepoSlug(String);
@@ -37,6 +37,9 @@ impl RepoSlug {
         }
         if repo.contains('/') {
             bail!("Repo slug must contain exactly one '/' separator: '{s}'");
+        }
+        if matches!(owner, "." | "..") || matches!(repo, "." | "..") {
+            bail!("Repo slug must not contain '.' or '..' path components: '{s}'");
         }
         if !is_valid_segment(owner) || !is_valid_segment(repo) {
             bail!(
@@ -148,8 +151,7 @@ fn canonicalize(path: &str) -> Option<RepoSlug> {
 ///
 /// Prefers the canonical GitHub slug's repo segment; otherwise falls back to
 /// the URL's trailing path segment (with any `.git` suffix stripped). The
-/// basename is sanitized to the portable instance-name charset and capped at
-/// 55 chars to leave room for collision suffixes.
+/// basename is normalized to a portable instance name.
 /// Returns `None` when nothing usable remains.
 pub(crate) fn git_repo_default_instance_name(repo_url: &str) -> Option<InstanceName> {
     let base = parse_repo_slug_from_url(repo_url)
@@ -161,8 +163,7 @@ pub(crate) fn git_repo_default_instance_name(repo_url: &str) -> Option<InstanceN
                 .next()
                 .map(|s| s.trim_end_matches(".git").to_string())
         })?;
-    let sanitized = crate::config::sanitize_instance_basename(&base)?;
-    InstanceName::new(&sanitized).ok()
+    crate::instance_name::from_basename(&base)
 }
 
 /// Detect the `owner/repo` slug for the GitHub remote of `git_dir`.
@@ -304,24 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn git_repo_default_instance_name_removes_leading_hyphens() {
-        let name = git_repo_default_instance_name("https://example.com/org/_-widget").unwrap();
-        assert_eq!(name.as_str(), "widget");
-
-        let name = git_repo_default_instance_name("https://example.com/org/--widget").unwrap();
-        assert_eq!(name.as_str(), "widget");
-    }
-
-    #[test]
-    fn git_repo_default_instance_name_caps_long_basenames() {
-        let long = format!("https://example.com/org/{}.git", "a".repeat(200));
-        let name = git_repo_default_instance_name(&long).unwrap();
-        assert_eq!(name.as_str().len(), 55);
-        assert!(name.as_str().chars().all(|c| c == 'a'));
-    }
-
-    #[test]
-    fn git_repo_default_instance_name_is_portable() {
+    fn git_repo_default_instance_name_normalizes_repo_basename() {
         let name =
             git_repo_default_instance_name("https://example.com/org/_my--repo_.git").unwrap();
         assert_eq!(name.as_str(), "my-repo");
@@ -427,6 +411,14 @@ mod tests {
     }
 
     #[test]
+    fn rejects_dot_segments_but_accepts_dot_prefixed_repositories() {
+        for slug in ["./repo", "../repo", "owner/.", "owner/.."] {
+            assert!(RepoSlug::new(slug).is_err());
+        }
+        assert!(RepoSlug::new("owner/.github").is_ok());
+    }
+
+    #[test]
     fn rejects_bad_chars() {
         // Smoke test that `RepoSlug::new` wires through the shared safe-name
         // char-class check; the class itself is exhaustively exercised by
@@ -515,10 +507,9 @@ mod tests {
     // the per-prefix URL examples above: each sampled a single instance of
     // what the properties below assert over the whole safe-name input space.
 
-    /// A non-empty `owner`/`repo` segment drawn from the safe-name class
-    /// (`[a-zA-Z0-9_.-]`) — exactly what `RepoSlug::new` accepts per segment.
-    /// Shared by both properties.
-    const SEGMENT: &str = "[a-zA-Z0-9_.-]{1,30}";
+    fn segment() -> impl Strategy<Value = String> {
+        "[a-zA-Z0-9_.-]{1,30}".prop_filter("exclude URL dot segments", |s| s != "." && s != "..")
+    }
 
     proptest! {
         /// Every `owner/repo` built from the safe-name class is accepted by
@@ -526,7 +517,7 @@ mod tests {
         /// accessors recompose the input, and `Display`, `FromStr`, and the
         /// serde string form all agree with it.
         #[test]
-        fn valid_slug_round_trips(owner in SEGMENT, repo in SEGMENT) {
+        fn valid_slug_round_trips(owner in segment(), repo in segment()) {
             let raw = format!("{owner}/{repo}");
             let parsed = RepoSlug::new(&raw).unwrap();
 
@@ -547,8 +538,8 @@ mod tests {
         #[test]
         fn url_round_trips_through_noise(
             prefix_idx in 0..GITHUB_URL_PREFIXES.len(),
-            owner in SEGMENT,
-            repo in SEGMENT,
+            owner in segment(),
+            repo in segment(),
             dot_git in any::<bool>(),
             trailing_slash in any::<bool>(),
         ) {

@@ -404,13 +404,15 @@ from cargo-mutants. Run such checks only in an authorized test environment;
 read-only CI review must report them as unrun when contributor execution is
 forbidden. The concrete forwarding checks above implement this pattern for SSH.
 
-The `lima-lookup` CI job installs Lima on macOS and runs
-`cargo test --test lima_lookup`. This CLI test supplies a hostile `PATH`, requires
-a successful production `limactl --version` probe, and stops setup at SSH key
-generation before creating a VM. The required `check` job depends on this
-positive execution witness. The Darwin Nix install check exercises the packaged
-Lima route; the Linux unit regression separately executes a packaged Lima fixture
-and a helper from its embedded search path. Neither check replaces VM integration.
+The `lima-lookup` CI job installs Lima on macOS and runs the full `coop`
+library unit suite (`cargo test -p coop --lib`) alongside
+`cargo test --test lima_lookup --test lima_mount_guard`. The lookup CLI test
+supplies a hostile `PATH`, requires a successful production `limactl --version`
+probe, and stops setup at SSH key generation before creating a VM. The required
+`check` job depends on this positive execution witness. The Darwin Nix install
+check exercises the packaged Lima route; the Linux unit regression separately
+executes a packaged Lima fixture and a helper from its embedded search path.
+Neither check replaces VM integration.
 
 The trusted-host-tool unit fixtures use a private synthetic filesystem root so
 they do not depend on tools installed on the development host. They cover fixed
@@ -421,9 +423,9 @@ paths cover exact-no-fallback behavior, non-FHS symlink targets, unknown config
 keys, path syntax, cleanup-category independence, and kernel-ordered handling
 of parent components inside symlink targets. The ignored Linux
 network namespace test additionally resolves the production `sudo` and
-`bridge` policy before exercising bridge-port isolation; ordinary unit tests do
-not require the production tools because CI installs those prerequisites only
-for the later isolated network gate.
+`bridge` policy before exercising bridge-port isolation. Ordinary unit tests do
+not require the production network tools. CI installs them before
+`cargo test --workspace` for the later isolated network gate.
 
 For file-transfer changes, extend the fixture through the later host operation
 that consumes the transferred data. Use the relevant real tool to exercise
@@ -451,7 +453,9 @@ cargo test --lib unmount_rejects_name_swapped_to_outside_mount -- --ignored
 The VM integration suite checks host directory, JSON state, template disk, and
 instance disk modes after creation and after commit/restore on both backends.
 On Firecracker it also extends a stopped instance's image without growing ext4,
-retries `coop resize` at that same absolute size, and checks ext4 capacity.
+retries `coop resize` at that same absolute size, checks that guest growth
+completed and the instance returned to stopped state, then boots and checks
+ext4 capacity. A missing guest tool leaves pending growth and a recovery shell.
 
 On Linux hosts with passwordless sudo, e2fsprogs, and loop-mount privileges,
 run `bash tests/privileged-disk.sh` after `cargo build --bin coop`. It exercises
@@ -463,12 +467,28 @@ It also waits for a short-lived holder during interrupted-mount recovery and
 removes the fixed chroot child mounts before rebuilding.
 It also corrupts an ext4 inode reference count, checks that read-only verification
 rejects it, then retries `coop resize` at the already extended image size and
-checks the filesystem's block capacity. It also checks a completed no-op retry
-and rejects a shrink hidden by whole-GiB rounding. The repair operation
-accepts exit code 1 (errors corrected), as defined by
+checks that the inconsistent inode remains unrepaired with growth pending.
+The probe repairs a separate copy with `e2fsck -fp`, rechecks it, and promotes
+that copy; it does not boot a guest. It also checks a no-op pending retry and
+rejects a shrink hidden by whole-GiB rounding. The probe's copy repair accepts
+exit bits 1 and 2, provided no failure bits are set. The privileged helper's
+separate `fsck-fix` operation accepts exit code 1 (errors corrected), as defined by
 [e2fsprogs 1.47.0](https://github.com/tytso/e2fsprogs/blob/v1.47.0/e2fsck/e2fsck.8.in).
-Nonzero results from other disk tools, reboot-required results, error combinations,
-and signals remain failures.
+The privileged helper still treats reboot-required results, error combinations,
+and signals as failures. The copy-repair probe has its own explicit bitmask
+policy for a stopped image.
+Linux CI also runs `tests/integration-sudo-prompt.py` with a disposable user
+whose sudo policy requires a password. It checks cancellation during the sudo
+prompt, terminal echo restoration, and that a headless `coop list` denies
+authentication promptly without changing the root-owned disk. A subsequent
+interactive `coop list` repairs the disk after password entry without echoing
+the password. It also cancels coop after a root command starts and checks the
+actual root process exits and terminal echo is restored. The test removes the
+user and fixture afterward.
+
+The Linux PTY unit test also makes a child exit with echo disabled, then checks
+that coop restores it. Disabling the restoration guard makes this test fail.
+
 The ignored unmount probe swaps a checked mountpoint name to an outside-mounted
 symlink between validation and `umount2`; it also checks a normal unmount.
 This host probe does not replace either VM integration gate.
@@ -531,11 +551,11 @@ parsing, or state composition:
 - `src/github_repo.rs`, `src/github_pat.rs`, `src/secret_store.rs` — slug
   parsing and secret routing
 - `src/fs_util.rs` — path manipulation helpers
-- `src/process_output.rs` — bounded concurrent stdout/stderr capture, timeout,
-  overflow, process-group cleanup, and direct-child reaping. Hermetic process
-  fixtures cover exact bounds, asymmetric pipe closure, ordinary descendants,
-  and a deliberately detached pipe holder, so this module remains fully in
-  mutation scope despite owning host IO.
+- `src/process_output.rs` — bounded concurrent stdout/stderr capture and pure
+  capture decisions remain in mutation scope. Hermetic process fixtures cover
+  exact bounds, asymmetric pipe closure, ordinary descendants, and a detached
+  pipe holder. The process and terminal adapters are excluded from mutation
+  scope and covered by process, PTY, and real-sudo integration tests.
 - `src/update_policy.rs` — updater source, tag, and release-asset identity
   policy (the shell-out orchestration remains in excluded `src/update.rs`)
 - `src/commands/` — pure input-compatibility guards, summary/message builders,
@@ -711,7 +731,7 @@ The `kani` CI job runs every workspace proof on PRs and pushes to `main`. It
 needs its own toolchain.
 
 Proofs live in a `#[cfg(kani)]` module so the normal build never compiles them.
-They live beside their kernels in `src/config.rs`, `src/proxy.rs`,
+They live beside their kernels in `src/config.rs`, `src/instance_name.rs`, `src/proxy.rs`,
 `src/privileged_disk.rs`, `src/setup_tool.rs`, `src/vsock_proxy.rs`,
 `src/commands/lifecycle.rs`, and `coop-proxy/src/proxy.rs`.
 
@@ -725,6 +745,21 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
 ```
 
 **Current proofs:**
+
+- `portable_name_is_exact_and_preserved` — parsing accepts exactly the portable
+  public-name grammar through 58 bytes and returns the original bytes unchanged.
+- `prefixing_valid_name_preserves_grammar` — explicitly concatenating the shared
+  `coop-` prefix with any accepted name fits both derived-name limits and
+  produces a name with single internal separators.
+- `normalization_step_and_finish_preserve_grammar` — one normalization step
+  preserves a provisional name with at most one trailing separator; finishing
+  removes that separator. The bounded step invariant applies to arbitrarily
+  long input and any name budget through 58 bytes.
+- `normalization_preserves_every_valid_bounded_name` — a valid public name is
+  unchanged when used as a derived basename if it fits the name budget.
+- `every_bounded_collision_suffix_is_portable` — suffixes `-2` through `-99`
+  remain valid under any budget with room for the suffix, preserve the retained
+  base prefix, and spell the requested number exactly.
 
 - `disk_relative_add_never_wraps` — the arithmetic kernel of `DiskSize::resolve`'s
   relative branch (`current.checked_add(delta)`): for any two non-zero `u32`
@@ -773,6 +808,11 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
 - `apt_directive_separator_handles_comments` — a block comment separates a
   directive when it contains a newline or is followed by whitespace; a line
   comment separates one only when it ends with a newline.
+
+The parser, normalization, and suffix proofs operate on production byte code.
+The prefixing proof checks byte concatenation, but does not model the `String`
+formatting in the derived-name constructors. Unit tests check their exact
+output from a validated `InstanceName`.
 
 The APT proofs cover byte-index decisions shared by the configuration scanner
 and directive parser. They do not establish equivalence with APT's full grammar

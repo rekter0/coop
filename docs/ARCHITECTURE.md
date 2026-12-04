@@ -30,6 +30,7 @@ coop/
 │   ├── setup_tool.rs       # Firecracker setup-tool roles and launch policy
 │   ├── network.rs          # Firecracker TAP/bridge/NAT networking
 │   ├── config.rs           # config model + loading (the type-safe core)
+│   ├── instance_name.rs    # instance-name type, grammar, derived identities, proofs
 │   ├── workspace.rs        # workspace sync (rsync) + ~/.ssh/config injection
 │   ├── guest.rs            # guest profiles, required binaries, baked package lists
 │   ├── guest_env_state.rs  # persisted guest env vars
@@ -49,7 +50,7 @@ coop/
 │   ├── ssh.rs              # interactive SSH launching
 │   ├── remote_command.rs   # injection-safe remote shell-command builder
 │   ├── cmd.rs              # host std::process::Command wrapper (redaction, sudo)
-│   ├── process_output.rs   # bounded concurrent capture + transient process groups
+│   ├── process_output.rs   # bounded capture + subprocess/terminal cleanup
 │   ├── port_forward.rs     # ssh -L port forwards + state
 │   ├── signal.rs           # SIGINT/SIGTERM cooperative cancellation
 │   ├── paths.rs            # GuestPath / HostPath type split
@@ -241,6 +242,10 @@ The lifecycle is **setup → up/start → shell → stop → destroy**. A first 
    with an SSH session prepared after bootstrap to include newly created proxy
    capability tokens. Hook command failures are warned, not fatal.
 
+A resize restart reuses the saved forwards and recorded agent boot choice. It
+skips guest-file installation and creation or post-start hooks; those remain
+part of ordinary `coop up` and `coop start` provisioning.
+
 Config, secrets, and workspace all cross the host→guest boundary here; the
 security-relevant details of each crossing are in
 [`trust-model.md`](trust-model.md).
@@ -255,12 +260,14 @@ their character classes), so `validate()` only checks *environmental* facts
 (paths exist, binaries are present). Secrets are stored indirected as `cmd:`
 retrieval commands and resolved at VM-start by `resolve_cmd_value`.
 
-Per-instance runtime state is a set of JSON sidecar files under the instance
-dir: `instance.json`, `vm_config.json`, `workspace.json`, `forwards.json`,
+Per-instance runtime state lives in private sidecar files under the instance
+dir. JSON files include `instance.json`, `vm_config.json`, `workspace.json`, `forwards.json`,
 `guest_env.json`, `model.json`, `proxy.json`,
 `creation.json` (selected creation recipe, completion, and deferred
-startup hook; mode `0600`), plus
-the Firecracker `.pid`/`.socket`/`.log`/vsock files and, with
+startup hook). The durable `agent-boot-state` file (mode `0600`) records whether
+the current boot completed agent bootstrap; missing legacy state is treated as
+disabled for an automatic resize restart. Firecracker also keeps a durable
+`disk-growth-pending` intent, `.pid`/`.socket`/`.log`/vsock files and, with
 `[readonly_mount]`, its `readonly-mount.ext4` image.
 Allocation refuses an occupied instance path. If any instance directory has
 unreadable metadata, allocation stops because its network index cannot be
