@@ -34,6 +34,8 @@ const UBUNTU_AMD64_IMAGE: &str = "https://cloud-images.ubuntu.com/releases/resol
 
 // Lima 2.3 checks the longest possible SSH multiplexing socket path against
 // macOS's 104-byte sockaddr_un limit (including its terminating NUL).
+/// Lifts the `sshd-vsock.socket` connection-rate limit on Ubuntu 26.04 images.
+const SCRIPT_SSHD_VSOCK: &str = include_str!("../scripts/guest/lima-sshd-vsock.sh");
 const LIMA_UNIX_PATH_MAX: usize = 104;
 const LIMA_LONGEST_SOCK: &str = "ssh.sock.1234567890123456";
 // Keep the image builder outside the namespace reserved for project VMs.
@@ -2350,6 +2352,7 @@ fn compose_provision_script_for_agents(
     s.push_str(&all_packages.join(" "));
     s.push_str(" < /dev/null\n");
     s.push_str(SCRIPT_LOCALE);
+    s.push_str(SCRIPT_SSHD_VSOCK);
 
     // Profile post-install scripts
     for post in &post_scripts {
@@ -4921,6 +4924,15 @@ exec /bin/sleep 15
         let install = script.find("Installing all packages").unwrap();
         let locale = script.find("locale-gen en_US.UTF-8").unwrap();
         assert!(install < locale, "locale-gen needs the locales package");
+    }
+
+    #[test]
+    fn provision_script_lifts_sshd_vsock_poll_limit() {
+        let script =
+            compose_provision_script("ssh-ed25519 AAAA test@test", &[], &GuestUser::default());
+        assert!(script.contains(
+            "cat >/etc/systemd/system/sshd-vsock.socket.d/coop-poll-limit.conf <<'SSHDVSOCKEOF'\n[Socket]\nPollLimitIntervalSec=0\nSSHDVSOCKEOF\n"
+        ));
     }
 
     #[test]

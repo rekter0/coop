@@ -70,6 +70,20 @@ persisted `lima.yaml` enables a graphical display. The fast-start template
 records the same setting explicitly. The macOS integration suite checks the
 effective Lima configuration after both instance creation and restart.
 
+## Lima SSH over vsock (Ubuntu 26.04)
+
+On Ubuntu 26.04 images, Lima reaches the guest's sshd through
+`sshd-vsock.socket`, which `systemd-ssh-generator` creates with
+`PollLimitIntervalSec=30s` and `PollLimitBurst=50`. Once more than 50
+connections arrive within 30 seconds, systemd stops accepting on the socket
+until the window ends, and SSH clients fail with "Connection timed out during
+banner exchange". Every coop command opens its own connection, so scripted
+loops and the integration suite exceed the limit. The Lima provision script
+(`scripts/guest/lima-sshd-vsock.sh`) installs a drop-in that sets
+`PollLimitIntervalSec=0`; `MaxConnections=64` still bounds concurrent
+sessions. Firecracker images are built from an Ubuntu 24.04 base and use
+coop's own `coop-vsock-ssh.socket`, so they are not affected.
+
 ## Firecracker base-image networking
 
 The upstream Firecracker image may enable `fcnet.service`, which assigns an

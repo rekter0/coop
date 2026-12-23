@@ -64,6 +64,13 @@
 
 ### Fixed
 
+- **SSH timeouts on Ubuntu 26.04 Lima images** — Ubuntu 26.04 limits
+  `sshd-vsock.socket`, which Lima uses to reach the guest's sshd, to 50
+  connections per 30 seconds. More than 50 coop commands in that window
+  stalled until it ended and failed with "Connection timed out during banner
+  exchange". Lima images now remove that limit with a systemd drop-in.
+  Existing images pick it up on their next rebuild (`coop setup` detects the
+  change).
 - **`coop ssh-config` / `coop editor` aliases** — the `coop-<name>` block now
   goes just above the first `Host`/`Match` line of `~/.ssh/config` instead of
   at the end, so a `Host *` section with its own `User`, `Port`, or
