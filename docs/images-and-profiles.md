@@ -7,7 +7,7 @@ coop builds **golden images** (templates) once and copies them to create VM inst
 A template is a fully provisioned ext4 root filesystem. The build process:
 
 1. Creates an ext4 disk image (default 8 GiB, configurable with `--template-size`)
-2. Provisions a base Ubuntu system (a downloaded Firecracker CI squashfs on Firecracker, Ubuntu 24.04 cloud image on Lima)
+2. Provisions a base Ubuntu system (a downloaded Firecracker CI squashfs on Firecracker, Ubuntu 26.04 LTS cloud image on Lima)
 3. Installs base packages, Docker, GitHub CLI, and the selected coding agents
 4. Applies requested profiles and, on Linux/Firecracker, extra packages
 5. On Linux/Firecracker, runs a requested `--post-install` script
@@ -15,10 +15,11 @@ A template is a fully provisioned ext4 root filesystem. The build process:
 coop stores the result under `~/.coop/images/<name>/`. When creating an instance, coop copies the template to create an instance-specific rootfs. The copy uses `cp --reflink=auto` on Linux. On filesystems that support reflinks (btrfs, XFS), this shares storage blocks until written, making the copy fast and space-efficient.
 
 On Linux, image builds reuse the downloaded Firecracker CI squashfs from the
-private coop data directory when its source URL and stored SHA-256 checksum
-match. Coop keeps one cached download, verifies it on each reuse, and downloads
-it again if it is missing, changed, or fails to unpack. Each build attempts to
-remove the previous working tree before unpacking. Cleanup failures are
+private coop data directory when its size and SHA-256 match the
+[architecture-specific pins](backends.md#firecracker-guest-artifact-pins).
+Coop ignores legacy cache manifests. It verifies each download before caching
+it, checks the file again on reuse and discards it after an unpack failure.
+Each build attempts to remove the previous working tree before unpacking. Cleanup failures are
 non-fatal, so extraction can retain stale files from an earlier build.
 
 ## Choose coding agents
@@ -175,8 +176,13 @@ current, startup reuses it. A new profile-derived image includes all five
 agents; an existing one keeps its recorded selection. For a predictable
 subset, use `coop setup --image NAME --agent AGENT` and `coop up --image NAME`.
 
-Explicitly named images are not affected by this shorthand. To choose the
-image name yourself, build it with `setup` and start a project from that image:
+**Profile builds and checkpoints share image names.** For example, if you
+commit a VM as `node-python`, creating another VM with `--profile python,node`
+can reuse that checkpoint or replace it when the recipe differs. To preserve
+the checkpoint, give it a distinct name such as `my-project-baseline`. Use
+`--image` to select an existing image without running the profile build.
+
+You can also give the profile build a separate name.
 
 ```bash
 coop setup --image ml-dev --profile python,node
@@ -232,8 +238,8 @@ List all images:
 
 ```
 $ coop images
-default              profiles: python, node              created: 2026-03-20T14:30:00Z     size: 4.2 GiB
-polyglot             profiles: python, node, rust        created: 2026-03-22T09:15:00Z     size: 6.1 GiB
+default agents: claude,codex,grok    profiles: python, node                   created: 2026-03-20T14:30:00Z     size: 4.2 GiB
+polyglot agents: claude,codex,grok    profiles: python, node, rust             created: 2026-03-22T09:15:00Z     size: 6.1 GiB
 ```
 
 Output includes the image name, installed agents and profiles, creation timestamp, and disk size.
@@ -283,8 +289,10 @@ coop records what went into each template in a `template-config.json` file along
 On Firecracker, `coop setup` compares the install recipe and post-install script hashes with the stored config. On Lima, it checks the provision-script hash, guest user, and baked marketplace and plugin lists for automatic rebuilds. Changing the selected agent set requires `--rebuild` or a new image name. The template version number is not compared. A change detected by the automatic checks rebuilds a current, complete base image. Use `--rebuild` for changes outside these checks. A missing or unreadable config file for an existing disk requires an explicit `--rebuild`, because coop cannot recover its agent set. Plain setup refuses an interrupted publication on either backend and an older Firecracker image whose metadata lacks the vsock listener capability, regardless of recipe hashes. For a base image, use `coop setup --image NAME --rebuild`; rebuilding a committed checkpoint discards its contents. An interrupted commit can instead be retried from its source instance with `coop commit --image NAME --force`.
 
 On Linux/Firecracker, when you omit `--profile` and `--extra-packages`, `coop
-setup` reuses the values from the existing template config. Running `coop setup`
-with no flags only rebuilds if the underlying install logic changed.
+setup` reuses the values from the existing template config. Repeat any custom
+`--guest-user` and `--post-install` options when rebuilding the same recipe.
+Omitting them selects the default guest user and no post-install script,
+which can trigger a rebuild.
 
 ## Rebuilding
 

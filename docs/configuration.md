@@ -408,7 +408,7 @@ whole GiB disk size. Human image sizes are approximate display values; JSON
 | `vcpu_count` | integer | `2` | Number of vCPUs for **new** instances. Must be > 0. Overridable with `--vcpus` on `setup` and `up`. Change an existing instance with `coop resize --vcpus`. |
 | `mem_size_mib` | integer | `4096` | Memory in MiB for **new** instances. Must be >= 128. Overridable with `--mem` on `setup` and `up`. Change an existing instance with `coop resize --mem`. |
 | `template_size_gib` | integer | `8` | Template rootfs disk size in GiB. Must be > 0. Overridable with `--template-size` on `setup`. |
-| `kernel_path` | string (path) | `~/.coop/vmlinux` | Path to the vmlinux kernel image. Linux/Firecracker only. |
+| `kernel_path` | string (path) | `~/.coop/vmlinux` | Linux/Firecracker only. Setup verifies the default kernel and all downloads. An existing file at a different path is a trusted custom kernel. |
 | `boot_args` | string | `console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw` | Kernel boot arguments. Linux/Firecracker only. |
 
 ## `network` section
@@ -593,6 +593,12 @@ Codex configuration injected into the guest VM at start time. Every field is opt
 
 coop preserves any other settings already present in the staged `config.toml`, but the `mcp_servers` table is owned by coop when `codex.mcp_servers` is configured. With `auth = "chatgpt"`, coop also writes `cli_auth_credentials_store = "keyring"` so Codex caches account credentials in the guest OS credential store instead of `auth.json`.
 
+Images built with Codex include the Secret Service packages used for ChatGPT
+login (`dbus-user-session`, `gnome-keyring`, and `libsecret-tools`) even if
+you selected API key authentication at build time. Images built
+[without Codex](images-and-profiles.md#choose-coding-agents) omit these
+packages from the base installation.
+
 ## `grok` section
 
 Grok Build configuration injected into the guest VM at start time. Every field is optional.
@@ -677,12 +683,6 @@ holds only a per-instance capability token, while the real credential stays on
 the host and is injected onto outbound requests the guest never sees. Absent
 config means no proxy — credentials are forwarded into the guest exactly as
 before.
-
-Every golden image installs the Secret Service packages this mode needs
-(`dbus-user-session`, `gnome-keyring`, `libsecret-tools`) regardless of the
-`auth` setting, because the image is built once and reused across configs —
-gating them would let a later `auth = "chatgpt"` edit meet an image that cannot
-serve it.
 
 `[proxy.openai]` accepts an OpenAI API key or a Codex workspace personal access
 token and cannot be combined with

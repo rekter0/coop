@@ -1,11 +1,9 @@
 # pi Integration
 
-coop installs [pi](https://github.com/earendil-works/pi) into guest images
-by default (`coop setup --agent pi` selects it explicitly; see
-[Choose coding agents](images-and-profiles.md#choose-coding-agents)) and gives
-you a dedicated `coop pi` launcher. This guide covers the
-command, the configuration that controls what gets injected into the guest,
-and the bootstrap sequence that runs when a VM starts.
+New images include [pi](https://github.com/earendil-works/pi) by default. If you
+[selected specific agents](images-and-profiles.md#choose-coding-agents)
+when building the image, include `--agent pi` to use `coop pi` in VMs
+created from it.
 
 ## Launching pi
 
@@ -188,13 +186,16 @@ the VM boots and SSH becomes available:
 
 ### Skipping bootstrap
 
+Use `--no-agents` to skip agent setup for this boot.
+
 ```bash
 coop up . --no-agents
 coop start --no-agents
 ```
 
-This skips the guest bootstrap sequence entirely. The VM still includes pi
-because it is baked into the image during `coop setup`.
+The VM keeps the tools and plugins baked into its image and any settings
+already on its disk. The flag does not prevent later sessions or startup
+hooks from receiving configured environment variables.
 
 ## Installation and updates
 

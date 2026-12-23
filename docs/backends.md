@@ -10,13 +10,20 @@ The Lima backend runs VMs through [Lima](https://lima-vm.io/), which wraps Apple
 
 ### Prerequisites
 
-Install Lima before running `coop setup`:
+Install Lima 2.1.3 or newer before running `coop setup` or `coop commit`:
 
 ```
 brew install lima
 ```
 
-Coop resolves `limactl` through the shared host-tool validator and uses a fixed helper `PATH`: `/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`. Setup verifies that `limactl --version` is reachable there; otherwise it fails with an install hint. The macOS Nix package instead embeds its exact Lima and helper store paths at build time and trusts the immutable Nix runtime closure. Neither route selects Lima from the caller's `PATH`.
+If you installed Lima with Homebrew, run `brew upgrade lima` to update it.
+For other installations, update Lima through the original installation method.
+
+Coop checks `limactl --version` before writing image artifacts. It resolves
+`limactl` through the shared host-tool validator and uses a fixed helper `PATH`
+of `/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
+The macOS Nix package embeds its exact Lima and helper store paths at build
+time and trusts the immutable Nix runtime closure.
 
 ### Setup process
 
@@ -24,13 +31,15 @@ Coop resolves `limactl` through the shared host-tool validator and uses a fixed 
 
 1. Generates a builder ID once per coop data directory, confirms the Lima name is unused, and saves it in `data_dir/lima-builder-id` before creating the VM. A saved ID in an older config is adopted instead.
 2. Generates an ed25519 SSH key pair, stored in the coop data directory.
-3. Creates a temporary builder VM named `cb-<id>` from an Ubuntu 24.04 cloud image. Project VMs use the `coop-` prefix, so a project named `builder` keeps the name `coop-builder`. The Lima YAML template includes a cloud-init provision script.
+3. Creates a temporary builder VM named `cb-<id>` from an Ubuntu 26.04 LTS cloud image. Project VMs use the `coop-` prefix, so a project named `builder` keeps the name `coop-builder`. The Lima YAML template includes a cloud-init provision script and Lima's netplan setting for the first-boot NIC rename.
 4. The provision script installs Docker, GitHub CLI, the coding agents selected for the image (pi brings Node.js 22), and any profile packages, creates the guest user with SSH access, and enables services.
 5. After provisioning completes, cleans cloud-init state so it re-runs on cloned instances.
 6. Stops the builder VM and extracts its disk as the golden image.
 7. Generates a fast-start Lima template that references the golden image directly. No cloud-init provisioning runs on instance start.
 
 Only one Lima image build runs at a time for a given Lima home. On first registration, coop checks both Lima's inventory and control directory for the generated name; it does not delete a VM under a newly registered name. Coop attempts to delete its builder after extraction or failure. A retry first deletes any VM with the saved builder name, then creates a new one; coop treats that recorded name as its own. If the recorded ID is lost (for example, after removing or changing `data_dir`), an interrupted builder under the old name needs manual cleanup. Older coop versions used `coop-builder`, which may also be a project VM, so this version leaves it alone. Inspect Lima's inventory and remove it manually only if it is a leftover builder.
+
+Running `coop setup` with a cached Ubuntu 24.04 golden image detects the changed source-image recipe and rebuilds it. New instances then clone the Ubuntu 26.04 image. Existing instance disks keep their current OS; stop/start does not upgrade them. Recreate an instance to use the new image, after saving any data you need from its disk.
 
 ### How instances work
 
@@ -124,10 +133,44 @@ The Firecracker backend runs [Firecracker microVMs](https://firecracker-microvm.
 `coop setup` prepares three artifacts:
 
 1. **Firecracker and jailer**: Setup downloads the pinned production v1.18.0 release, checks the architecture-specific archive digest, extracts both binaries, and publishes them together under `/var/lib/coop/firecracker/v1.18.0/`. That directory and its ancestors must be root-owned and not writable by unprivileged users. Setup and launch verify both installed files against pinned digests. The system service runs the matching jailer in the foreground. The jailer drops the VMM to a distinct unprivileged UID/GID and confines it to a fresh chroot and mount namespace.
-2. **Guest kernel**: Fetched from Firecracker's CI S3 bucket. The search starts at the managed release's minor version and can fall back to an older CI bucket when assets lag.
-3. **Template rootfs**: Built by downloading the Firecracker CI squashfs rootfs (Ubuntu-based), unpacking it, creating an ext4 image at the configured template size, and running an install script inside a chroot. The script installs Docker, GitHub CLI, the selected coding agents (pi brings Node.js 22), and profile packages. It configures the guest user with SSH keys and sets up systemd-networkd plus a socket-activated AF_VSOCK listener that forwards to loopback SSH. Newly created instances persist `[vm].firecracker_control`; `vsock` is opt-in, while existing and untagged instances retain `legacy_tcp`. Image metadata records whether the listener is present, so selecting or restoring an older image in vsock mode fails before disk or instance state is changed and tells the user to rebuild it. Because committed disks contain guest-authored state, Firecracker commit repairs and verifies a staging disk before publishing fresh capability metadata. Both setup and commit mark publication incomplete before replacing the live disk; the marker prevents consumers from using mismatched disk and metadata. Plain `coop setup --image X` refuses an image with this marker. Retry an interrupted commit from its source instance with `coop commit --image X --force`, or explicitly rebuild an interrupted base image with `coop setup --image X --rebuild`. A Firecracker image with metadata lacking the vsock listener capability needs explicit `--rebuild` even if its recipe hashes differ. Rebuilding a committed checkpoint discards its contents.
+2. **Guest kernel**: Setup verifies the size and SHA-256 of every kernel download before installation and rechecks an existing `~/.coop/vmlinux`. If verification fails, move that file aside and rerun `coop setup`. An existing file at a different `vm.kernel_path` is a trusted custom kernel. VM launch does not repeat the setup check.
+3. **Template rootfs**: Built by verifying the Firecracker CI Ubuntu squashfs against its pinned size and SHA-256 before privileged extraction, creating an ext4 image at the configured template size, and running an install script inside a chroot. The script installs Docker, GitHub CLI, the selected coding agents (pi brings Node.js 22), and profile packages. It configures the guest user with SSH keys and sets up systemd-networkd plus a socket-activated AF_VSOCK listener that forwards to loopback SSH. Newly created instances persist `[vm].firecracker_control`; `vsock` is opt-in, while existing and untagged instances retain `legacy_tcp`. Image metadata records whether the listener is present, so selecting or restoring an older image in vsock mode fails before disk or instance state is changed and tells the user to rebuild it. Because committed disks contain guest-authored state, Firecracker commit repairs and verifies a staging disk before publishing fresh capability metadata. Both setup and commit mark publication incomplete before replacing the live disk; the marker prevents consumers from using mismatched disk and metadata. Plain `coop setup --image X` refuses an image with this marker. Retry an interrupted commit from its source instance with `coop commit --image X --force`, or explicitly rebuild an interrupted base image with `coop setup --image X --rebuild`. A Firecracker image with metadata lacking the vsock listener capability needs explicit `--rebuild` even if its recipe hashes differ. Rebuilding a committed checkpoint discards its contents.
 
 All three steps are idempotent. Setup reuses a verified managed binary pair and does not overwrite an incomplete or modified root-owned release directory. If that directory fails verification, stop VMs using it, have an administrator remove that release directory, and rerun `coop setup`. An interrupted publication leaves a staging directory that a later setup removes after its timeout window; it does not replace a published pair. When coop pins a newer release, setup installs a separate versioned directory. Existing running VMs keep their executable, and stopped instance disks and image metadata are unchanged. Rolling back coop reuses the older installed pair if it still verifies. A custom or legacy `firecracker_bin` override must be removed before setup or launch. Older user-data-directory copies are no longer launched.
+
+### Firecracker guest artifact pins
+
+Setup uses `vmlinux-6.1.155` and `ubuntu-24.04.squashfs` from
+`https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/<arch>/`.
+The CI directory is pinned separately from the VMM. If an object disappears
+or changes, setup cannot fetch a verified replacement. Retry transient errors
+and report persistent failures so maintainers can review the pins.
+
+Every Monday at 06:23 UTC, [Update Firecracker pins](../.github/workflows/update-firecracker.yml)
+checks both architectures and opens or refreshes one draft PR when pins change.
+Maintainers can also dispatch it on `main`. Run `python3 scripts/update-firecracker.py`
+with Python 3.11+ and authenticated `gh` to preview a proposal without editing files.
+
+- A stable release must have been published at least seven full days ago.
+  Both archives must have been uploaded and last updated by the same cutoff.
+  The updater checks each archive against GitHub's SHA-256 and hashes the
+  Firecracker and jailer files in memory without running them.
+- The kernel and squashfs must each be at least seven days old on both
+  architectures. The updater chooses the newest eligible release directory
+  with a common pair of filenames and checks S3 modification times again on
+  download. If CI lags the VMM, the two versions can advance separately.
+- The updater refuses downgrades and stops if a selected file at a currently
+  pinned location has different bytes. Investigate such changes independently.
+  The age rule applies to update proposals. Setup uses the compiled pins.
+
+Before merging, verify the proposed hashes against trusted upstream evidence
+or independently retained copies. Check the [kernel workarounds](platform-notes.md)
+and the guest configuration script against the proposed kernel and rootfs.
+Run `cargo test --lib guest_artifact_live_downloads -- --ignored` to check the
+four guest downloads. On a clean Linux host, run setup with two fresh image
+names sharing one data directory to exercise cold and warm caches. Test boot
+and upgrade from the previous release. A pin change alone does not trigger a
+template rebuild.
 
 ### How instances work
 

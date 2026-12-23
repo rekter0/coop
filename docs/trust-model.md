@@ -223,6 +223,11 @@ origins runtime-selectable. See [architecture](ARCHITECTURE.md#coop-update).
 
 ## Documented, accepted trade-offs
 
+- Firecracker setup checks downloaded kernels and base filesystems against
+  [compiled pins](backends.md#firecracker-guest-artifact-pins) before publication
+  or privileged extraction. This trusts the initial pin review and private host
+  storage. A pre-existing custom kernel is a trusted host override. Setup does
+  not authenticate previously built templates or committed images.
 - Native agent installers are trusted build inputs. omp is a prebuilt binary
   from the latest `can1357/oh-my-pi` GitHub release, checked against that
   release's `SHA256SUMS.txt` (integrity, not independent provenance); pi comes
